@@ -152,14 +152,14 @@ class LabManifestsTest(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(render(*arguments).returncode, 0)
 
-    def test_argo_uses_a_narrow_project_and_reviewed_sync(self):
+    def test_argo_uses_a_narrow_project_and_automatic_sync(self):
         application = yaml.safe_load((ROOT / "argocd/applications/workload-api.yaml").read_text(encoding="utf-8"))
         project = yaml.safe_load((ROOT / "argocd/projects/workload-lab.yaml").read_text(encoding="utf-8"))
         namespace = yaml.safe_load((ROOT / "argocd/namespaces/workloads.yaml").read_text(encoding="utf-8"))
         spec = application["spec"]
         self.assertEqual(spec["source"], {"repoURL": REPO, "targetRevision": "main", "path": "apps/workload-api"})
         self.assertEqual(spec["project"], project["metadata"]["name"])
-        self.assertIs(spec["syncPolicy"]["automated"]["enabled"], False)
+        self.assertEqual(spec["syncPolicy"]["automated"], {"enabled": True, "prune": True, "selfHeal": True})
         self.assertEqual(project["spec"]["sourceRepos"], [REPO])
         self.assertEqual(project["spec"]["destinations"], [spec["destination"]])
         self.assertEqual(project["spec"]["clusterResourceWhitelist"], [])

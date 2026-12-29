@@ -83,6 +83,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-        run: >-
-          python -B -m scripts.check_promotion --repository .. --base "$BASE" --merge "$GITHUB_SHA"
-          --head "$HEAD" --head-ref "$HEAD_REF" --head-repository "$HEAD_REPOSITORY"
+        run: |
+          helm template workload-api ../apps/workload-api > ../rendered.yaml
+          python -B -m scripts.check_promotion --repository .. --base "$BASE" --merge "$GITHUB_SHA" \
+            --head "$HEAD" --head-ref "$HEAD_REF" --head-repository "$HEAD_REPOSITORY" --rendered ../rendered.yaml

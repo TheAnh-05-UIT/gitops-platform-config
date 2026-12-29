@@ -139,8 +139,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_policy_check_accepts_a_service_without_a_workload_only_before_its_release(self):
         manifest = self.root / "rendered.yaml"
-        manifest.write_text("kind: Service
-")
+        manifest.write_text("kind: Service\n")
         command = [sys.executable, str(ROOT / "scripts/check_deployment_policies.py"), str(manifest)]
         self.assertEqual(subprocess.run(command, capture_output=True).returncode, 1)
         self.assertEqual(subprocess.run([*command, "--unreleased"], capture_output=True).returncode, 0)

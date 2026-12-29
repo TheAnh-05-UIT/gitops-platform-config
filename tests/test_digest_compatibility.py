@@ -7,10 +7,9 @@ from unittest.mock import patch
 
 import yaml
 
-from scripts.check_promotion import WORKLOAD_APPLICATION, render_promotion, verify_workload_surface
-
+from scripts.check_promotion import render_promotion, verify_workload_surface
 from scripts.promotion_policy import (
-    CONTROL_PATH, IMAGE_REPOSITORY, REVERTED_SHA, VALUES_PATH, ImageIdentity,
+    CONTROL_PATH, IMAGE_REPOSITORY, REVERTED_SHA, VALUES_PATH, WORKLOAD_API, ImageIdentity,
     PolicyError, guard, image_identity, patch_image, read_state, validate_rendered,
 )
 
@@ -40,34 +39,29 @@ class DigestCompatibilityTests(unittest.TestCase):
         self.assertIn(f'  tag: "{CANDIDATE}" # provenance\r\n  digest: "{DIGEST}"\r\nreplicaCount: 2\r\n', patched)
         self.assertEqual(image_identity(patched).reference, f"{IMAGE_REPOSITORY}@{DIGEST}")
 
-    def test_guard_uses_paired_source_and_digest_and_rejects_downgrade(self):
-        state = approved()
-        pinned = patch_image(VALUES, ImageIdentity(CURRENT, OLD_DIGEST))
-        promoted = patch_image(pinned, ImageIdentity(CANDIDATE, DIGEST))
-        self.assertEqual(guard(state, state, pinned, promoted, {VALUES_PATH},
-                               head_ref=state.request.branch), "promotion")
-        wrong = patch_image(VALUES, ImageIdentity(CANDIDATE, OLD_DIGEST))
-        with self.assertRaisesRegex(PolicyError, "Pin differs from approved digest"):
-            guard(state, state, pinned, wrong, {VALUES_PATH}, head_ref=state.request.branch)
-        wrong_sha = patch_image(VALUES, ImageIdentity("e" * 40, DIGEST))
-        with self.assertRaisesRegex(PolicyError, "Image does not match the trusted request"):
-            guard(state, state, pinned, wrong_sha, {VALUES_PATH}, head_ref=state.request.branch)
-        tag_only = VALUES.replace(CURRENT, CANDIDATE)
-        with self.assertRaisesRegex(PolicyError, "Cannot remove digest pinning"):
-            guard(state, state, pinned, tag_only, {VALUES_PATH}, head_ref=state.request.branch)
+    def release(self, old, new, state=None):
+        state, base = state or approved(), read_state({
+            "generation": 0, "frozen": False, "request": None, "blocked_images": BLOCKS,
+        })
+        receipt = {"sha": state.request.sha, "digest": state.request.digest, "run_id": 1, "run_attempt": 1}
+        paths = {CONTROL_PATH, VALUES_PATH, WORKLOAD_API.receipt_path(state.request.sha)}
+        return guard(base, state, old, new, paths, head_ref=state.request.branch, receipt=receipt)
 
-    def test_first_pin_keeps_current_source_and_existing_pin_cannot_be_rebound(self):
-        changing = approved()
-        pinning = approved(CURRENT)
-        pinned = patch_image(VALUES, ImageIdentity(CURRENT, DIGEST))
-        self.assertEqual(guard(pinning, pinning, VALUES, pinned, {VALUES_PATH},
-                               head_ref=pinning.request.branch), "promotion")
-        with self.assertRaisesRegex(PolicyError, "First digest pin"):
-            guard(changing, changing, VALUES, patch_image(VALUES, ImageIdentity(CANDIDATE, DIGEST)),
-                  {VALUES_PATH}, head_ref=changing.request.branch)
+    def test_guard_uses_paired_source_and_digest_and_rejects_downgrade(self):
+        pinned = patch_image(VALUES, ImageIdentity(CURRENT, OLD_DIGEST))
+        self.assertEqual(self.release(pinned, patch_image(pinned, ImageIdentity(CANDIDATE, DIGEST))), "release")
+        for new, reason in (
+            (patch_image(VALUES, ImageIdentity(CANDIDATE, OLD_DIGEST)), "Pin differs from the requested digest"),
+            (patch_image(VALUES, ImageIdentity("e" * 40, DIGEST)), "Image does not match the release request"),
+            (VALUES.replace(CURRENT, CANDIDATE), "Pin differs from the requested digest"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PolicyError, reason):
+                self.release(pinned, new)
+
+    def test_existing_pin_cannot_be_rebound(self):
         other = patch_image(VALUES, ImageIdentity(CURRENT, OLD_DIGEST))
         with self.assertRaisesRegex(PolicyError, "cannot be rebound"):
-            guard(pinning, pinning, other, pinned, {VALUES_PATH}, head_ref=pinning.request.branch)
+            self.release(other, patch_image(VALUES, ImageIdentity(CURRENT, DIGEST)), approved(CURRENT))
 
     def test_rollback_matches_trusted_pair_and_blocks_digest_aliases(self):
         state = approved()
@@ -112,8 +106,8 @@ class DigestCompatibilityTests(unittest.TestCase):
 
         def read_object(repository, *args):
             if args[0] == "show":
-                assert args[-1].endswith(WORKLOAD_APPLICATION)
-                return (ROOT / WORKLOAD_APPLICATION).read_text(encoding="utf-8")
+                assert args[-1].endswith(WORKLOAD_API.application_path)
+                return (ROOT / WORKLOAD_API.application_path).read_text(encoding="utf-8")
             if args[0] == "ls-tree":
                 return "\0".join(f"100644 blob {sha}\t{path}" for path, sha in sha_for_path.items())
             body = content[args[-1]]

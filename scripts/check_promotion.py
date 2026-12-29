@@ -19,11 +19,11 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 
 from .promotion_policy import (
-    CONFIG_REPOSITORY, CONTROL_PATH, IMAGE_REPOSITORY, SOURCE_REPOSITORY, VALUES_PATH,
-    PolicyError, guard, image_identity, is_sha, load_yaml, read_state, require, validate_rendered,
+    CONFIG_REPOSITORY, RECEIPTS_ROOT, WORKLOAD_API, PolicyError, guard, image_identity, is_sha, load_yaml,
+    match_receipt, read_receipt, read_state, receipt_text, require, validate_rendered,
 )
 from .check_deployment_policies import check_deployment
-from .promote_image import GitHubReader, check_rejection_history, registry_digest, verify_evidence
+from .promote_image import GitHubReader, check_rejection_history, registry_digest, verify_run
 
 PUBLISH_JOBS = {
     "Build and smoke": {"Build image", "Test HTTP endpoints", "Upload tested image"},
@@ -32,12 +32,6 @@ PUBLISH_JOBS = {
     "Publish image": {"Verify image archive", "Load the scanned image", "Publish image to GHCR",
                        "Upload verified publication receipt"},
 }
-IMAGE_MANIFESTS = {
-    "application/vnd.oci.image.manifest.v1+json",
-    "application/vnd.docker.distribution.manifest.v2+json",
-}
-WORKLOAD_CHART = "apps/workload-api"
-WORKLOAD_APPLICATION = "argocd/applications/workload-api.yaml"
 
 def git(repository, *args):
     try:
@@ -48,33 +42,47 @@ def git(repository, *args):
         raise PolicyError("Required Git objects are inaccessible") from None
 
 
-def check_merge(repository, base, merge, head, head_ref, head_repository, rendered=None):
+def tree_file(repository, commit, path):
+    """Return a file from a commit, or None when that commit does not have it."""
+    if not git(repository, "ls-tree", "--name-only", commit, "--", path).strip():
+        return None
+    return git(repository, "show", f"{commit}:{path}")
+
+
+def check_merge(repository, base, merge, head, head_ref, head_repository, rendered=None, *, service=WORKLOAD_API):
     require(all(map(is_sha, (base, merge, head))), "Expected immutable Git commit SHAs")
     parents = git(repository, "rev-list", "--parents", "-n", "1", merge).split()
     require(parents == [merge, base, head], "Merge candidate does not match the trusted base and PR head")
-    paths = set(git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0")) - {""}
-    old = git(repository, "show", f"{base}:{VALUES_PATH}")
-    new = git(repository, "show", f"{merge}:{VALUES_PATH}")
-    before = read_state(load_yaml(git(repository, "show", f"{base}:{CONTROL_PATH}")))
-    after = read_state(load_yaml(git(repository, "show", f"{merge}:{CONTROL_PATH}")))
+    status = git(repository, "diff", "--no-renames", "--name-status", "-z", base, merge).split("\0")
+    changes = dict(zip(status[1::2], status[::2]))
+    require(all(kind == "A" for path, kind in changes.items() if path.startswith(RECEIPTS_ROOT)),
+            "Stored receipts cannot be changed or removed")
+    old = git(repository, "show", f"{base}:{service.values_path}")
+    new = git(repository, "show", f"{merge}:{service.values_path}")
+    before = read_state(load_yaml(git(repository, "show", f"{base}:{service.control_path}")), service)
+    after = read_state(load_yaml(git(repository, "show", f"{merge}:{service.control_path}")), service)
+    target = image_identity(new, service)
+    changed = image_identity(old, service) != target
     rollback_targets = set()
-    if before != after and after.frozen and after.request is None and image_identity(old) != image_identity(new):
-        commits = git(repository, "log", "--first-parent", "--format=%H", base, "--", VALUES_PATH)
+    if before != after and after.frozen and after.request is None and changed:
+        commits = git(repository, "log", "--first-parent", "--format=%H", base, "--", service.values_path)
         for commit in commits.splitlines():
             try:
-                rollback_targets.add(image_identity(git(repository, "show", f"{commit}:{VALUES_PATH}")))
+                rollback_targets.add(image_identity(git(repository, "show", f"{commit}:{service.values_path}"), service))
             except PolicyError:
                 continue
-    operation = guard(before, after, old, new, paths, rollback_targets, head_ref=head_ref)
-    if operation == "promotion":
-        require(head_repository.lower() == CONFIG_REPOSITORY, "Promotion branch must belong to the config repository")
+    stored = tree_file(repository, merge, service.receipt_path(target.tag)) if changed else None
+    operation = guard(before, after, old, new, set(changes), rollback_targets, head_ref=head_ref,
+                      receipt=read_receipt(stored, service) if stored is not None else None, service=service)
+    if operation == "release":
+        require(head_repository.lower() == CONFIG_REPOSITORY, "Release branch must belong to the config repository")
     if rendered is not None:
         manifests = [doc for doc in yaml.safe_load_all(rendered) if isinstance(doc, dict)]
-        validate_rendered(manifests, image_identity(new))
+        validate_rendered(manifests, target, service)
     return operation
 
 
-def approval_marker(number, base, head, merge, intent, rendered_image):
+def approval_marker(number, base, head, merge, intent, rendered_image, service=WORKLOAD_API):
     request = intent if isinstance(intent, dict) else asdict(intent)
     binding = {
         "config": CONFIG_REPOSITORY,
@@ -83,8 +91,8 @@ def approval_marker(number, base, head, merge, intent, rendered_image):
         "head": head,
         "merge": merge,
         "intent": request,
-        "generation": int(request["id"].removeprefix("workload-api-g")),
-        "source_repository": SOURCE_REPOSITORY,
+        "generation": int(request["id"].rsplit("-g", 1)[1]),
+        "source_repository": service.source_repository,
         "rendered_image": rendered_image,
     }
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -99,19 +107,19 @@ def surface_review_marker(number, base, head, merge, operation):
 
 def touches_deployment_surface(repository, base, merge):
     paths = git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0")
-    return any(path != VALUES_PATH and path.startswith(("apps/", "argocd/", "scripts/", ".github/workflows/", "promotion/"))
+    return any(path != WORKLOAD_API.values_path and path.startswith(("apps/", "argocd/", "scripts/", ".github/workflows/", "promotion/"))
                and not path.lower().endswith(".md") for path in paths)
 
 
-def verify_workload_surface(repository, merge, *, expected_tag=None):
+def verify_workload_surface(repository, merge, *, expected_tag=None, service=WORKLOAD_API):
     """Read only regular Git blobs and render in an empty Helm environment."""
-    application = load_yaml(git(repository, "show", f"{merge}:{WORKLOAD_APPLICATION}"))
+    application = load_yaml(git(repository, "show", f"{merge}:{service.application_path}"))
     source = application["spec"]["source"]
-    require(source == {"repoURL": f"https://github.com/{CONFIG_REPOSITORY}.git", "path": WORKLOAD_CHART,
+    require(source == {"repoURL": f"https://github.com/{CONFIG_REPOSITORY}.git", "path": service.chart_path,
                        "targetRevision": "main"} and not application["spec"].get("sources")
             and application["spec"]["destination"] == {"namespace": "workloads", "server": "https://kubernetes.default.svc"},
             "Workload Application source or effective Helm values changed")
-    entries = [row for row in git(repository, "ls-tree", "-r", "-z", merge, "--", WORKLOAD_CHART).split("\0") if row]
+    entries = [row for row in git(repository, "ls-tree", "-r", "-z", merge, "--", service.chart_path).split("\0") if row]
     require(2 <= len(entries) <= 80, "Candidate chart file count is outside the verified range")
     with tempfile.TemporaryDirectory() as isolated:
         root = Path(isolated)
@@ -120,7 +128,7 @@ def verify_workload_surface(repository, merge, *, expected_tag=None):
             mode, kind, object_id = metadata.split()
             parts = path.split("/")
             require(mode == "100644" and kind == "blob" and is_sha(object_id)
-                    and parts[:2] == WORKLOAD_CHART.split("/")
+                    and parts[:2] == service.chart_path.split("/")
                     and all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part) for part in parts),
                     "Candidate chart contains an unsupported Git entry")
             size = int(git(repository, "cat-file", "-s", object_id))
@@ -128,40 +136,40 @@ def verify_workload_surface(repository, merge, *, expected_tag=None):
             output = root.joinpath(*parts)
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(git(repository, "cat-file", "blob", object_id), encoding="utf-8", newline="")
-        chart = root / WORKLOAD_CHART
+        chart = root / service.chart_path
         require(not load_yaml((chart / "Chart.yaml").read_text(encoding="utf-8")).get("dependencies"),
                 "Candidate chart introduces Helm dependencies")
-        image = image_identity((root / VALUES_PATH).read_text(encoding="utf-8"))
+        image = image_identity((root / service.values_path).read_text(encoding="utf-8"), service)
         require(expected_tag is None or image.tag == expected_tag, "Merge candidate selects a different image")
         env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "TMP", "TEMP") if key in os.environ}
         env.update(HOME=isolated, USERPROFILE=isolated, KUBECONFIG=str(root / "absent-kubeconfig"),
                    HELM_CACHE_HOME=isolated, HELM_CONFIG_HOME=isolated, HELM_DATA_HOME=isolated)
         try:
-            result = subprocess.check_output(["helm", "template", "workload-api", str(chart), "-n", "workloads"],
+            result = subprocess.check_output(["helm", "template", service.name, str(chart), "-n", "workloads"],
                                              cwd=root, env=env, timeout=30, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             raise PolicyError("Isolated candidate chart render failed") from None
     manifests = [document for document in yaml.safe_load_all(result) if isinstance(document, dict)]
-    _verify_workload_manifests(manifests, image)
+    _verify_workload_manifests(manifests, image, service)
     return image.reference
 
 
-def _verify_workload_manifests(manifests, image):
-    required = {("apps/v1", "Deployment", "workload-api"), ("v1", "Service", "workload-api")}
+def _verify_workload_manifests(manifests, image, service):
+    required = {("apps/v1", "Deployment", service.name), ("v1", "Service", service.name)}
     allowed = required | {
-        ("networking.k8s.io/v1", "Ingress", "workload-api"),
-        ("autoscaling/v2", "HorizontalPodAutoscaler", "workload-api"),
-        ("policy/v1", "PodDisruptionBudget", "workload-api"),
-        ("networking.k8s.io/v1", "NetworkPolicy", "workload-api"),
-        ("v1", "ResourceQuota", "workload-api-budget"),
-        ("v1", "LimitRange", "workload-api-budget"),
+        ("networking.k8s.io/v1", "Ingress", service.name),
+        ("autoscaling/v2", "HorizontalPodAutoscaler", service.name),
+        ("policy/v1", "PodDisruptionBudget", service.name),
+        ("networking.k8s.io/v1", "NetworkPolicy", service.name),
+        ("v1", "ResourceQuota", f"{service.name}-budget"),
+        ("v1", "LimitRange", f"{service.name}-budget"),
     }
     identities = {(obj.get("apiVersion"), obj.get("kind"), obj.get("metadata", {}).get("name"))
                   for obj in manifests}
     require(len(identities) == len(manifests) and required <= identities <= allowed
             and all(obj.get("metadata", {}).get("namespace", "workloads") == "workloads" for obj in manifests),
             "Candidate chart renders an unexpected object")
-    validate_rendered(manifests, image)
+    validate_rendered(manifests, image, service)
     deployment = next(obj for obj in manifests if obj["kind"] == "Deployment")
     pod = deployment["spec"]["template"]["spec"]
     require(len(pod["containers"]) == 1 and not pod.get("initContainers") and not pod.get("ephemeralContainers"),
@@ -217,10 +225,9 @@ def fetch_candidate(repository, number, merge, token):
             "Fetched merge object does not match the GitHub candidate")
 
 
-def render_promotion(repository, merge, tag):
-    # The merge guard already restricts promotion to values.yaml. Use the
-    # same immutable chart/render policy for promotion, rollback and review.
-    return verify_workload_surface(repository, merge, expected_tag=tag)
+def render_promotion(repository, merge, tag, service=WORKLOAD_API):
+    # Use the same chart and render policy for a release, a rollback and a review.
+    return verify_workload_surface(repository, merge, expected_tag=tag, service=service)
 
 
 def next_review_page(links, page):
@@ -288,14 +295,15 @@ def review_approved(config, number, head, marker, reviewer_ids, author_id):
     raise PolicyError("PR review history exceeds the verified scan limit")
 
 
-def publication_evidence(source, request, now):
+def publication_evidence(source, request, committed, now, service=WORKLOAD_API):
+    """Compare a new receipt with the original evidence on GitHub and in the registry."""
     endpoint = f"actions/runs/{request.run_id}"
     attempt = f"{endpoint}/attempts/{request.run_attempt}"
-    run = source.get(SOURCE_REPOSITORY, attempt)
-    current = source.get(SOURCE_REPOSITORY, endpoint)
+    run = source.get(service.source_repository, attempt)
+    current = source.get(service.source_repository, endpoint)
     require(current.get("id") == request.run_id and current.get("run_attempt") == request.run_attempt
             and run.get("status") == "completed", "Publication attempt is stale or incomplete")
-    jobs = source.get(SOURCE_REPOSITORY, f"{attempt}/jobs?per_page=100")
+    jobs = source.get(service.source_repository, f"{attempt}/jobs?per_page=100")
     required_jobs = [job for job in jobs["jobs"] if job["name"] in PUBLISH_JOBS]
     require(jobs["total_count"] == len(jobs["jobs"]) and len(required_jobs) == len(PUBLISH_JOBS)
             and {job["name"] for job in required_jobs} == PUBLISH_JOBS.keys()
@@ -307,14 +315,12 @@ def publication_evidence(source, request, now):
                 and {step["name"] for step in steps} == PUBLISH_JOBS[job["name"]]
                 and all(step["conclusion"] == "success" for step in steps),
                 "Required validation, scan or publication step is missing, failed or skipped")
-    receipt = source.receipt(request)
+    receipt = source.receipt(request, service)
     require(isinstance(receipt, dict), "Missing or invalid publication receipt")
-    media_type = receipt.get("media_type")
-    require(media_type in IMAGE_MANIFESTS, "Promotion requires a supported single-image manifest")
-    require(re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("archive_sha256", "")))
-            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(receipt.get("image_id", "")))
-            and receipt.get("scanner_version") == "v0.76.2",
-            "Publication receipt has no verified scan handoff")
+    require(receipt == committed, "Committed receipt differs from the original on GitHub")
+    read_receipt(receipt_text(receipt), service)
+    match_receipt(request, receipt)
+    verify_run(request, run, service)
     try:
         published = datetime.fromisoformat(receipt["published_at"])
         started = datetime.fromisoformat(run["run_started_at"])
@@ -323,64 +329,83 @@ def publication_evidence(source, request, now):
     except (TypeError, ValueError, KeyError):
         valid_time = False
     require(valid_time, "Publication receipt is stale or outside the trusted workflow attempt")
-    protected = source.get(SOURCE_REPOSITORY, "branches/main")
-    tip = protected["commit"]["sha"]
+    tip = source_tip(source, service)
+    require(request.sha == tip, "Release source is no longer the tip of workload main")
+    registry_digest(request, media_type=receipt["media_type"], image_id=receipt["image_id"], service=service)
+    return tip
+
+
+def stored_evidence(source, request, receipt, service=WORKLOAD_API):
+    """Check a re-promotion with the receipt that a reviewed release stored on protected main.
+
+    The GitHub artifact expires after 30 days, so it is not needed here.
+    """
+    match_receipt(request, receipt)
+    tip = source_tip(source, service)
+    if request.sha != tip:
+        comparison = source.get(service.source_repository, f"compare/{request.sha}...{tip}")
+        require(comparison["merge_base_commit"]["sha"] == request.sha, "Release source is not part of workload main")
+    registry_digest(request, media_type=receipt["media_type"], image_id=receipt["image_id"], service=service)
+    return tip
+
+
+def source_tip(source, service):
+    protected = source.get(service.source_repository, "branches/main")
     require(protected.get("protected") is True, "Workload main is not protected")
-    ancestor = False
-    if request.mode == "repromote" and request.sha != tip:
-        comparison = source.get(SOURCE_REPOSITORY, f"compare/{request.sha}...{tip}")
-        ancestor = comparison["merge_base_commit"]["sha"] == request.sha
-    digest = registry_digest(request, media_type=media_type, image_id=receipt["image_id"])
-    verify_evidence(request, {
-        "receipt": receipt, "run": run, "source_tip": tip, "ancestor": ancestor,
-        "observed_digest": digest,
-    })
+    tip = protected["commit"]["sha"]
+    require(is_sha(tip), "Missing workload main SHA")
     return tip
 
 
 def verify_pull(repository, config, source, number, trusted_base, reviewer_ids, bot_id, *,
-                now=None, fetch=None, expected_head="", expected_merge=""):
+                now=None, fetch=None, expected_head="", expected_merge="", service=WORKLOAD_API):
     pr, candidate = current_candidate(config, number, trusted_base)
     base, merge, head = candidate[:3]
     require(not expected_head or head == expected_head, "PR head no longer matches the event")
     require(not expected_merge or merge == expected_merge, "PR merge candidate no longer matches the refresh input")
     if fetch is not None:
         fetch(repository, number, merge)
-    operation = check_merge(repository, *candidate)
+    operation = check_merge(repository, *candidate, service=service)
     actor = pr.get("user") or {}
     author = actor.get("id")
     marker = None
     tip = None
-    if operation == "promotion":
+    if operation == "release":
         require(type(bot_id) is int and bot_id > 0 and type(author) is int
                 and author == bot_id and actor.get("type") == "Bot",
-                "Promotion PR does not belong to the configured bot")
-        require(bool(reviewer_ids), "Promotion requires authorized reviewers")
-        state = read_state(load_yaml(git(repository, "show", f"{base}:{CONTROL_PATH}")))
-        intent = state.request
-        rendered = render_promotion(repository, merge, intent.sha)
-        tip = publication_evidence(source, intent, now or datetime.now(timezone.utc))
-        check_rejection_history(config, intent)
-        marker = approval_marker(number, base, head, merge, intent, rendered)
+                "Release PR does not belong to the configured bot")
+        require(bool(reviewer_ids), "A release requires authorized reviewers")
+        intent = read_state(load_yaml(git(repository, "show", f"{merge}:{service.control_path}")), service).request
+        rendered = render_promotion(repository, merge, intent.sha, service)
+        path = service.receipt_path(intent.sha)
+        if intent.mode == "promote":
+            receipt = read_receipt(git(repository, "show", f"{merge}:{path}"), service)
+            tip = publication_evidence(source, intent, receipt, now or datetime.now(timezone.utc), service)
+        else:
+            receipt = read_receipt(git(repository, "show", f"{base}:{path}"), service)
+            tip = stored_evidence(source, intent, receipt, service)
+        check_rejection_history(config, intent, service)
+        marker = approval_marker(number, base, head, merge, intent, rendered, service)
     else:
         surface_change = touches_deployment_surface(repository, base, merge)
-        values_changed = git(repository, "show", f"{base}:{VALUES_PATH}") != git(repository, "show", f"{merge}:{VALUES_PATH}")
+        values_changed = (git(repository, "show", f"{base}:{service.values_path}")
+                          != git(repository, "show", f"{merge}:{service.values_path}"))
         if operation == "rollback" or surface_change:
             marker = surface_review_marker(number, base, head, merge, operation)
             require(type(author) is int and author > 0 and reviewer_ids
                     and review_approved(config, number, head, marker, reviewer_ids, author),
                     f"Independent approval of exact Config change required. Review body: {marker}")
         if operation == "rollback" or surface_change or values_changed:
-            verify_workload_surface(repository, merge)
+            verify_workload_surface(repository, merge, service=service)
 
-    if operation == "promotion":
+    if operation == "release":
         require(review_approved(config, number, head, marker, reviewer_ids, author),
                 f"Independent approval of exact candidate required. Review body: {marker}")
     refreshed, current = current_candidate(config, number, trusted_base)
     current_actor = refreshed.get("user") or {}
     require(current == candidate and current_actor.get("id") == author
             and current_actor.get("type") == actor.get("type")
-            and (tip is None or source.head(SOURCE_REPOSITORY) == tip),
+            and (tip is None or source.head(service.source_repository) == tip),
             "Protected refs or PR candidate changed during verification")
     if marker is not None:
         require(review_approved(config, number, head, marker, reviewer_ids, author),

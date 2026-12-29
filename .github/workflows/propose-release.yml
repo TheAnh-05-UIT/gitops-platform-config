@@ -1,0 +1,70 @@
+name: Propose release
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Release the newest image, roll back, or re-promote a withdrawn image
+        required: true
+        type: choice
+        options: [promote, rollback, repromote]
+      sha:
+        description: Full source commit of the image, for a rollback or re-promotion
+        type: string
+      reason:
+        description: Reason, for a rollback or re-promotion
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: propose-release
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    name: Open the release pull request
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      vars.PROMOTION_PROPOSAL_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: promotion-proposal
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the protected policy
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'PyYAML==6.0.3'
+      # A pull request opened with GITHUB_TOKEN does not start the trusted guard, so the bot is a GitHub App.
+      - name: Create a short-lived App token for this repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PROMOTION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTION_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: gitops-platform-config
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or reuse the release pull request
+        env:
+          ACTION: ${{ inputs.action || 'promote' }}
+          IMAGE_SHA: ${{ inputs.sha }}
+          REASON: ${{ inputs.reason }}
+          PROMOTION_PROPOSAL_ENABLED: ${{ vars.PROMOTION_PROPOSAL_ENABLED }}
+          PROMOTION_APP_TOKEN: ${{ steps.app.outputs.token }}
+          PROMOTION_BOT_LOGIN: ${{ steps.app.outputs.app-slug }}[bot]
+          PROMOTION_CONFIG_READ_TOKEN: ${{ github.token }}
+          PROMOTION_SOURCE_READ_TOKEN: ${{ secrets.PROMOTION_WORKLOAD_READ_TOKEN || github.token }}
+        run: python -B -m scripts.submit_promotion --action "$ACTION" --sha "$IMAGE_SHA" --reason "$REASON"

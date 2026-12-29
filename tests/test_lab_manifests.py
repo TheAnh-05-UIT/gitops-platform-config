@@ -36,7 +36,7 @@ class LabManifestsTest(unittest.TestCase):
 
     def test_default_remains_fixed_clusterip_and_preserves_placement_and_image(self):
         documents = self.assert_rendered()
-        self.assertEqual(set(documents), {"Deployment", "Service"})
+        self.assertEqual(set(documents), {"Deployment", "Service", "NetworkPolicy"})
         deployment = documents["Deployment"]
         spec = deployment["spec"]
         self.assertEqual(spec["replicas"], 2)
@@ -63,7 +63,7 @@ class LabManifestsTest(unittest.TestCase):
             values = Path(directory) / "values.yaml"
             values.write_text(patched, encoding="utf-8")
             documents = self.assert_rendered("-f", str(values))
-        self.assertEqual(set(documents), {"Deployment", "Service"})
+        self.assertEqual(set(documents), {"Deployment", "Service", "NetworkPolicy"})
         validate_rendered(list(documents.values()), candidate)
 
     def test_restricted_pod_has_writable_tmp_and_http_probes(self):
@@ -126,7 +126,7 @@ class LabManifestsTest(unittest.TestCase):
             ("networkPolicy.enabled=true", "networkPolicy.allowedIngress[0].namespace=kube-system"),
             ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=*.example.test", "ingress.tlsSecretName=tls"),
             ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=10.0.0.1", "ingress.tlsSecretName=tls"),
-            ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=workload.example.test", "ingress.tlsSecretName=tls", "networkPolicy.enabled=true"),
+            ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=workload.example.test", "ingress.tlsSecretName=tls", "networkPolicy.allowedIngress=null"),
         ]
         for settings in cases:
             with self.subTest(settings=settings):

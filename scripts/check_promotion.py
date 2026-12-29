@@ -549,10 +549,14 @@ def main():
     parser.add_argument("--head", required=True)
     parser.add_argument("--head-ref", required=True)
     parser.add_argument("--head-repository", required=True)
+    parser.add_argument("--rendered", type=Path, help="Rendered workload-api manifests, to compare their image as well")
     args = parser.parse_args()
     try:
         _, result = check_candidate(args.repository, args.base, args.merge, args.head, args.head_ref,
                                     args.head_repository)
+        if args.rendered:
+            check_merge(args.repository, args.base, args.merge, args.head, args.head_ref, args.head_repository,
+                        args.rendered.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as error:
         message = str(error) if isinstance(error, PolicyError) else "Invalid or unreadable merge inputs"
         parser.exit(1, f"Promotion guard blocked: {message}\n")

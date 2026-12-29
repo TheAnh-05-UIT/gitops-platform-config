@@ -4,22 +4,25 @@ from pathlib import Path
 import yaml
 
 
+WORKLOAD_KINDS = ("Deployment", "Rollout", "StatefulSet")
+
+
 def check_deployment(deployment):
-    name = deployment["metadata"]["name"]
+    kind, name = deployment["kind"], deployment["metadata"]["name"]
     pod_spec = deployment["spec"]["template"]["spec"]
     pod_security = pod_spec.get("securityContext") or {}
     containers = pod_spec["containers"] + (pod_spec.get("initContainers") or [])
     errors = []
 
     if pod_spec.get("automountServiceAccountToken") is not False:
-        errors.append(f"Deployment/{name}: require automountServiceAccountToken: false.")
+        errors.append(f"{kind}/{name}: require automountServiceAccountToken: false.")
 
     for field in ("hostNetwork", "hostPID", "hostIPC"):
         if pod_spec.get(field):
-            errors.append(f"Deployment/{name}: forbid {field}.")
+            errors.append(f"{kind}/{name}: forbid {field}.")
 
     for container in containers:
-        location = f"Deployment/{name}, container/{container['name']}"
+        location = f"{kind}/{name}, container/{container['name']}"
 
         image = container.get("image") or ""
         reference, _, digest = image.partition("@")
@@ -78,7 +81,7 @@ def main():
         deployments = [
             document
             for document in yaml.safe_load_all(file)
-            if isinstance(document, dict) and document.get("kind") == "Deployment"
+            if isinstance(document, dict) and document.get("kind") in WORKLOAD_KINDS
         ]
 
     if not deployments:

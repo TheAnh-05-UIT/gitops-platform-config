@@ -42,10 +42,10 @@ class TrustedPromotionTests(unittest.TestCase):
         self.jobs = [{"name": name, "conclusion": "success",
                       "steps": [{"name": step, "conclusion": "success"} for step in names]}
                      for name, names in (
-                         ("Build and smoke", ["Build image", "Test HTTP endpoints", "Upload tested image"]),
-                         ("Scan image", ["Verify image archive", "Scan image with Trivy", "Scan image secrets",
+                         ("release / Build and smoke", ["Build image", "Test the running image", "Upload tested image"]),
+                         ("release / Scan image", ["Verify image archive", "Scan image with Trivy", "Scan image secrets",
                                          "Generate SBOM from tested image", "Upload image SBOM"]),
-                         ("Publish image", ["Verify image archive", "Load the scanned image",
+                         ("release / Publish image", ["Verify image archive", "Load the scanned image",
                                             "Publish image to GHCR", "Upload verified publication receipt"]),
                      )]
         self.review = {
@@ -78,6 +78,8 @@ class TrustedPromotionTests(unittest.TestCase):
         source.receipt.return_value = self.proof["receipt"]
         source.get.side_effect = lambda repo, path: {
             "branches/main": {"protected": True, "commit": {"sha": self.proof["source_tip"]}},
+            "actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1":
+                {"workflow_runs": [{"head_sha": self.proof["source_tip"]}]},
             f"compare/{NEXT}...{self.proof['source_tip']}": {"merge_base_commit": {"sha": self.ancestor}},
             "actions/runs/42": self.proof["run"],
             "actions/runs/42/attempts/1": self.proof["run"],
@@ -87,8 +89,8 @@ class TrustedPromotionTests(unittest.TestCase):
         }[path]
         objects = {
             ("rev-list", "--parents", "-n", "1", MERGE): self.parents,
-            ("diff", "--no-renames", "--name-status", "-z", BASE_SHA, MERGE):
-                "".join(f"{kind}\0{path}\0" for path, kind in self.changes.items()),
+            ("diff", "--no-renames", "--raw", "--no-abbrev", "-z", BASE_SHA, MERGE):
+                "".join(f":100644 100644 {'0' * 40} {'0' * 40} {kind}\0{path}\0" for path, kind in self.changes.items()),
             ("ls-tree", "--name-only", MERGE, "--", RECEIPT_PATH): RECEIPT_PATH if self.stored else "",
             ("show", f"{MERGE}:{RECEIPT_PATH}"): self.stored and receipt_text(self.stored),
             ("show", f"{BASE_SHA}:{RECEIPT_PATH}"): self.stored and receipt_text(self.stored),
@@ -99,6 +101,7 @@ class TrustedPromotionTests(unittest.TestCase):
         }
         with (
             patch("scripts.check_promotion.git", side_effect=lambda _, *args: objects[args]),
+            patch.dict("scripts.check_promotion.CATALOG", {"workload-api": WORKLOAD_API}, clear=True),
             patch("scripts.check_promotion.render_promotion", return_value=RENDERED_IMAGE) as render,
             patch("scripts.check_promotion.registry_digest", side_effect=self.registry_error) as registry,
         ):
@@ -222,7 +225,7 @@ class TrustedPromotionTests(unittest.TestCase):
 
     def test_release_of_an_outdated_source_is_rejected(self):
         self.proof["source_tip"] = "9" * 40
-        with self.assertRaisesRegex(PolicyError, "no longer the tip"):
+        with self.assertRaisesRegex(PolicyError, "newer commit of this service"):
             self.verify()
 
     def repromotion(self):

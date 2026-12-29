@@ -235,7 +235,7 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "Prior closed"):
             check_rejection_history(reader, self.state.request)
 
-    def merge(self, status, stored=None, head=None):
+    def merge(self, status, stored=None, head=None, mode="100644"):
         merge = "e" * 40
         blobs = {
             f"{BASE_SHA}:{VALUES_PATH}": PINNED_BASE, f"{merge}:{VALUES_PATH}": PINNED_CANDIDATE,
@@ -249,7 +249,7 @@ class PromotionTests(unittest.TestCase):
         def git(_, operation, *args):
             return {
                 "rev-list": lambda: f"{merge} {BASE_SHA} {'d' * 40}",
-                "diff": lambda: "".join(f"{kind}\0{path}\0" for path, kind in status.items()),
+                "diff": lambda: "".join(f":100644 {mode} {'0' * 40} {'0' * 40} {kind}\0{path}\0" for path, kind in status.items()),
                 "ls-tree": lambda: args[-1] if stored else "",
                 "show": lambda: blobs[args[0]],
             }[operation]()
@@ -265,6 +265,10 @@ class PromotionTests(unittest.TestCase):
             self.merge(status)
         with self.assertRaisesRegex(PolicyError, "does not match the trusted base"):
             self.merge(status, receipt_text(self.receipt), head=NEXT)
+
+    def test_release_files_cannot_be_symbolic_links(self):
+        with self.assertRaisesRegex(PolicyError, "regular files"):
+            self.merge({VALUES_PATH: "M", CONTROL_PATH: "M", RECEIPT_PATH: "A"}, receipt_text(self.receipt), mode="120000")
 
     def test_stored_receipts_are_immutable(self):
         for kind in ("M", "D", "T"):

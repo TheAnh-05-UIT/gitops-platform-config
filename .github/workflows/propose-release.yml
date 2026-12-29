@@ -10,6 +10,11 @@ on:
         required: true
         type: choice
         options: [promote, rollback, repromote]
+      service:
+        description: Service name from catalog/services.yaml, or all for a promotion
+        required: true
+        default: all
+        type: string
       sha:
         description: Full source commit of the image, for a rollback or re-promotion
         type: string
@@ -60,6 +65,7 @@ jobs:
       - name: Open or reuse the release pull request
         env:
           ACTION: ${{ inputs.action || 'promote' }}
+          SERVICE: ${{ inputs.service || 'all' }}
           IMAGE_SHA: ${{ inputs.sha }}
           REASON: ${{ inputs.reason }}
           PROMOTION_PROPOSAL_ENABLED: ${{ vars.PROMOTION_PROPOSAL_ENABLED }}
@@ -67,4 +73,4 @@ jobs:
           PROMOTION_BOT_LOGIN: ${{ steps.app.outputs.app-slug }}[bot]
           PROMOTION_CONFIG_READ_TOKEN: ${{ github.token }}
           PROMOTION_SOURCE_READ_TOKEN: ${{ secrets.PROMOTION_WORKLOAD_READ_TOKEN || github.token }}
-        run: python -B -m scripts.submit_promotion --action "$ACTION" --sha "$IMAGE_SHA" --reason "$REASON"
+        run: python -B -m scripts.submit_promotion --action "$ACTION" --service "$SERVICE" --sha "$IMAGE_SHA" --reason "$REASON"

@@ -80,8 +80,10 @@ class LabManifestsTest(unittest.TestCase):
             "capabilities": {"drop": ["ALL"]},
         })
         self.assertEqual(container["volumeMounts"], [{"name": "tmp", "mountPath": "/tmp"}])
-        for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+        for probe in ("startupProbe", "readinessProbe"):
             self.assertEqual(container[probe]["httpGet"], {"path": "/healthz", "port": "http"})
+        self.assertEqual(container["livenessProbe"]["tcpSocket"], {"port": "http"})
+        self.assertNotIn("httpGet", container["livenessProbe"])
 
     def test_policy_rejects_unsafe_pod(self):
         deployment = self.assert_rendered()["Deployment"]

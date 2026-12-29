@@ -138,7 +138,10 @@ class DemoContractTests(unittest.TestCase):
             allowed = {(item["group"], item["kind"]) for item in scope["spec"]["namespaceResourceWhitelist"]}
             used = {(doc["apiVersion"].partition("/")[0] if "/" in doc["apiVersion"] else "", kind)
                     for kind, doc in docs.items()}
-            self.assertEqual(used, allowed)
+            # The shared chart can also render a canary rollout and a lab database.
+            optional = {("apps", "StatefulSet"), ("argoproj.io", "Rollout"), ("argoproj.io", "AnalysisTemplate")}
+            self.assertLessEqual(used, allowed)
+            self.assertLessEqual(allowed - used, optional)
             revisions.add(spec["source"]["targetRevision"])
         self.assertEqual(revisions, {"<reviewed-config-commit>"})
 
@@ -158,7 +161,8 @@ class DemoContractTests(unittest.TestCase):
             self.assertEqual(deploy["metadata"]["labels"], api_docs["Service"]["spec"]["selector"])
             container, = deploy["spec"]["containers"]
             self.assertEqual(container["ports"], [{"name": "http", "containerPort": 8080}])
-            for probe in ("readinessProbe", "livenessProbe", "startupProbe"):
+            self.assertEqual(container["livenessProbe"]["tcpSocket"], {"port": "http"})
+            for probe in ("readinessProbe", "startupProbe"):
                 self.assertEqual(container[probe]["httpGet"], {"path": "/healthz", "port": "http"})
             for pod in (deploy, worker, batch):
                 self.assertEqual(pod["spec"]["nodeSelector"], expected_placement)

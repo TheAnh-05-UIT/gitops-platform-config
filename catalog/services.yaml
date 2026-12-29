@@ -1,0 +1,17 @@
+# One entry per service. After an edit run: python -m scripts.service_catalog sync
+workload-api:
+  source: theanh-05-uit/gitops-platform-workload-api
+  workflow: .github/workflows/ci.yml
+  image: ghcr.io/theanh-05-uit/gitops-platform-workload-api
+  # Released and reverted before receipts existed. This block can never be removed.
+  required_blocks: [2dd86b7d8237da0ae37878ae99bc9cf983e3a9d0]
+
+orders-api:
+  source: theanh-05-uit/gitops-platform-workload-api
+  workflow: .github/workflows/orders-api.yml
+  image: ghcr.io/theanh-05-uit/gitops-platform-orders-api
+  # First values of the chart. Later changes go to apps/orders-api/values.yaml.
+  values:
+    livenessPath: /livez
+    migration: {command: [node, src/migrate.js]}
+    postgres: {enabled: true, storage: 1Gi}

@@ -54,20 +54,26 @@ class TrustedPromotionTests(unittest.TestCase):
                                             "Publish image to GHCR", "Upload verified publication receipt"]),
                      )]
         self.review = {
+            "id": 101, "submitted_at": "2026-11-26T00:00:00Z",
             "state": "APPROVED", "commit_id": HEAD, "user": {"id": REVIEWER, "type": "User"},
             "body": approval_marker(10, BASE_SHA, HEAD, MERGE, self.intent, RENDERED_IMAGE),
         }
 
-    def verify(self, reviews=None):
+    def verify(self, reviews=None, *, review_reads=None, candidates=None, fetch=None, **expected):
         config, source = Mock(), Mock()
-        def config_response(repo, path):
+        sequences = iter(review_reads) if review_reads is not None else None
+        pulls = iter(candidates) if candidates is not None else None
+
+        def config_response(repo, path, *, with_links=False):
             self.assertEqual(repo, CONFIG_REPOSITORY)
             if path == "pulls/10":
-                return self.pull
+                return self.pull if pulls is None else next(pulls)
             if path == "branches/main":
                 return {"protected": True, "commit": {"sha": BASE_SHA}}
             if path == "pulls/10/reviews?per_page=100&page=1":
-                return [self.review] if reviews is None else reviews
+                self.assertTrue(with_links)
+                listing = next(sequences) if sequences is not None else ([self.review] if reviews is None else reviews)
+                return listing, []
             if path.startswith("pulls?state=closed"):
                 return []
             self.fail(f"Unexpected config API endpoint {path}")
@@ -96,13 +102,64 @@ class TrustedPromotionTests(unittest.TestCase):
             patch("scripts.check_promotion.render_promotion", return_value=RENDERED_IMAGE) as render,
             patch("scripts.check_promotion.registry_digest", return_value=self.proof["observed_digest"]),
         ):
-            result = verify_pull(Path("."), config, source, 10, BASE_SHA, {REVIEWER}, BOT, now=NOW)
+            result = verify_pull(Path("."), config, source, 10, BASE_SHA, {REVIEWER}, BOT,
+                                 now=NOW, fetch=fetch, **expected)
         render.assert_called_once_with(Path("."), MERGE, NEXT)
         source.receipt.assert_called_once()
+        self.assertEqual([call.args for call in config.get.call_args_list if call.kwargs.get("with_links")],
+                         [(CONFIG_REPOSITORY, "pulls/10/reviews?per_page=100&page=1")] * 2)
         return result
 
     def test_verified_candidate(self):
         self.assertEqual(self.verify(), ("promotion", MERGE))
+
+    def test_fresh_refresh_observes_approval_after_initial_failure(self):
+        with self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate required"):
+            self.verify([])
+        self.assertEqual(self.verify(expected_merge=MERGE), ("promotion", MERGE))
+
+    def test_approval_revoked_during_verification_is_rejected(self):
+        for state in ("DISMISSED", "CHANGES_REQUESTED"):
+            with self.subTest(state=state), self.assertRaisesRegex(
+                PolicyError, "Independent approval changed during verification",
+            ):
+                revoked = self.review | {"state": state}
+                self.verify(review_reads=[[self.review], [revoked]])
+
+    def test_stale_event_head_or_dispatch_merge_is_rejected_before_fetch(self):
+        fetch = Mock()
+        with self.assertRaisesRegex(PolicyError, "PR head no longer matches the event"):
+            self.verify(fetch=fetch, expected_head="f" * 40)
+        with self.assertRaisesRegex(PolicyError, "PR merge candidate no longer matches the refresh input"):
+            self.verify(fetch=fetch, expected_merge="f" * 40)
+        fetch.assert_not_called()
+
+    def test_candidate_changed_while_run_was_in_progress(self):
+        for updated in ({"merge_commit_sha": "f" * 40}, {"head": self.pull["head"] | {"sha": "f" * 40}}):
+            with self.subTest(updated=updated), self.assertRaisesRegex(PolicyError, "candidate changed during"):
+                self.verify(candidates=[self.pull, self.pull | updated])
+        moved_base = self.pull | {"base": self.pull["base"] | {"sha": "f" * 40}}
+        with self.assertRaisesRegex(PolicyError, "checked-out protected main"):
+            self.verify(candidates=[self.pull, moved_base])
+
+    def test_closed_draft_and_missing_candidate_are_rejected(self):
+        for candidate, reason in (
+            (self.pull | {"state": "closed"}, "open, mergeable candidate"),
+            (self.pull | {"draft": True}, "non-draft PR"),
+            (None, "Malformed GitHub candidate response"),
+            (self.pull | {"head": None}, "Malformed GitHub candidate response"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PolicyError, reason):
+                self.verify(candidates=[candidate])
+
+    def test_wrong_reviewer_cannot_approve_exact_candidate(self):
+        with self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate required"):
+            self.verify([self.review | {"user": {"id": 99, "type": "User"}}])
+
+    def test_candidate_enclosing_workflow_change_is_rejected(self):
+        self.paths = f"{VALUES_PATH}\0.github/workflows/trusted-promotion.yml\0"
+        with self.assertRaisesRegex(PolicyError, "Promotion must change only the values file"):
+            self.verify()
 
     def test_approval_for_other_head_base_or_merge_is_rejected(self):
         other = "f" * 40
@@ -198,13 +255,17 @@ class TrustedPromotionTests(unittest.TestCase):
         import yaml
 
         workflow = yaml.load(Path(".github/workflows/trusted-promotion.yml").read_bytes(), Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"pull_request_target"})
+        self.assertEqual(set(workflow["on"]), {"pull_request_target", "workflow_dispatch"})
         trusted = workflow["jobs"]["trusted-promotion"]
         checkout = next(step for step in trusted["steps"] if step.get("uses", "").startswith("actions/checkout@"))
         self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
         self.assertEqual(checkout["with"]["persist-credentials"], "false")
         self.assertEqual(trusted["permissions"], {"contents": "read", "pull-requests": "read"})
+        self.assertEqual(workflow["permissions"], {})
         self.assertEqual(trusted["environment"], "promotion-verification")
+        self.assertEqual(trusted["steps"][0]["name"], "Require protected main before checkout")
+        self.assertIn('"$GITHUB_REF" == "refs/heads/main"', trusted["steps"][0]["run"])
+        self.assertFalse(any("head.sha" in step.get("with", {}).get("ref", "") for step in trusted["steps"]))
 
     def test_registry_verifies_raw_manifest_and_scanned_config_id(self):
         media_type = self.proof["receipt"]["media_type"]

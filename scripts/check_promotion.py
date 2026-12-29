@@ -14,6 +14,7 @@ import zipfile
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -171,17 +172,28 @@ def _verify_workload_manifests(manifests, image):
 def current_candidate(config, number, trusted_base):
     require(type(number) is int and number > 0 and is_sha(trusted_base), "Invalid protected base or PR number")
     pr = config.get(CONFIG_REPOSITORY, f"pulls/{number}")
-    base, head = pr["base"], pr["head"]
-    require(pr["number"] == number and pr["state"] == "open" and pr.get("mergeable") is True,
+    require(isinstance(pr, dict), "Malformed GitHub candidate response")
+    require(type(pr.get("number")) is int and pr["number"] == number
+            and pr.get("state") == "open" and pr.get("mergeable") is True,
             "GitHub has not resolved an open, mergeable candidate")
+    require(pr.get("draft") is False, "GitHub candidate must be a non-draft PR")
     protected = config.get(CONFIG_REPOSITORY, "branches/main")
-    require(base["repo"]["full_name"].lower() == CONFIG_REPOSITORY and base["ref"] == "main"
-            and base["sha"] == trusted_base and protected["commit"]["sha"] == trusted_base
-            and protected.get("protected") is True,
+    try:
+        base, head = pr["base"], pr["head"]
+        base_repo = base["repo"]["full_name"].lower()
+        protected_sha = protected["commit"]["sha"]
+        base_ref, base_sha = base["ref"], base["sha"]
+        head_sha, head_ref, head_repo = head["sha"], head["ref"], head["repo"]["full_name"]
+    except (AttributeError, KeyError, TypeError):
+        raise PolicyError("Malformed GitHub candidate response") from None
+    require(base_repo == CONFIG_REPOSITORY and base_ref == "main" and base_sha == trusted_base
+            and protected_sha == trusted_base and protected.get("protected") is True,
             "Config base is no longer the checked-out protected main")
-    merge = pr["merge_commit_sha"]
-    require(is_sha(merge) and is_sha(head["sha"]), "GitHub candidate has no immutable merge and head SHAs")
-    return pr, (base["sha"], merge, head["sha"], head["ref"], head["repo"]["full_name"])
+    merge = pr.get("merge_commit_sha")
+    require(is_sha(merge) and is_sha(head_sha), "GitHub candidate has no immutable merge and head SHAs")
+    require(isinstance(head_ref, str) and head_ref and isinstance(head_repo, str) and head_repo,
+            "Malformed GitHub candidate response")
+    return pr, (base_sha, merge, head_sha, head_ref, head_repo)
 
 
 def fetch_candidate(repository, number, merge, token):
@@ -211,22 +223,67 @@ def render_promotion(repository, merge, tag):
     return verify_workload_surface(repository, merge, expected_tag=tag)
 
 
+def next_review_page(links, page):
+    require(isinstance(links, list) and all(isinstance(link, str) for link in links),
+            "Malformed GitHub review pagination")
+    relations = {}
+    for header in links:
+        for field in re.split(r",\s*(?=<)", header):
+            match = re.fullmatch(r'\s*<(https://api\.github\.com/[^<>]+)>;\s*rel="(next|prev|first|last)"\s*', field)
+            require(match is not None and match[2] not in relations, "Malformed GitHub review pagination")
+            relations[match[2]] = match[1]
+    if "next" in relations:
+        target = parse_qs(urlsplit(relations["next"]).query)
+        require(target.get("page") == [str(page + 1)], "GitHub review pagination is not sequential")
+    elif "last" in relations:
+        require(parse_qs(urlsplit(relations["last"]).query).get("page") == [str(page)],
+                "GitHub review pagination omitted the next page")
+    return "next" in relations
+
+
 def review_approved(config, number, head, marker, reviewer_ids, author_id):
     latest = {}
+    seen = set()
+    continuation = False
     for page in range(1, 11):
-        reviews = config.get(CONFIG_REPOSITORY, f"pulls/{number}/reviews?per_page=100&page={page}")
+        reviews, links = config.get(CONFIG_REPOSITORY, f"pulls/{number}/reviews?per_page=100&page={page}",
+                                    with_links=True)
+        require(isinstance(reviews, list) and len(reviews) <= 100, "Malformed GitHub review page")
+        require(reviews or not continuation, "GitHub review pagination ended before the next page")
         for review in reviews:
-            user = review.get("user") or {}
-            identity = user.get("id")
-            if (type(identity) is int and identity in reviewer_ids and identity != author_id
-                    and user.get("type") == "User"
-                    and review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}):
-                latest[identity] = review
-        if len(reviews) < 100:
-            return (
-                all(r["state"] != "CHANGES_REQUESTED" for r in latest.values())
-                and any(r["state"] == "APPROVED" and r.get("commit_id") == head
-                        and (r.get("body") or "").strip() == marker for r in latest.values())
+            require(isinstance(review, dict), "Malformed GitHub review")
+            review_id, state = review.get("id"), review.get("state")
+            require(type(review_id) is int and review_id > 0 and review_id not in seen,
+                    "Missing or repeated GitHub review ID")
+            seen.add(review_id)
+            require(state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED", "PENDING"),
+                    "Unknown GitHub review state")
+            if state in ("COMMENTED", "PENDING"):
+                continue
+            user = review.get("user")
+            require(isinstance(user, dict) and type(user.get("id")) is int and user["id"] > 0
+                    and isinstance(user.get("type"), str), "Malformed GitHub reviewer identity")
+            identity = user["id"]
+            if identity not in reviewer_ids or identity == author_id or user["type"] != "User":
+                continue
+            try:
+                submitted = datetime.fromisoformat(review["submitted_at"])
+            except (KeyError, TypeError, ValueError):
+                raise PolicyError("Malformed GitHub review timestamp") from None
+            require(submitted.utcoffset() is not None, "Malformed GitHub review timestamp")
+            body = review.get("body")
+            require(is_sha(review.get("commit_id")) and (body is None or isinstance(body, str)),
+                    "Malformed GitHub review binding")
+            previous = latest.get(identity)
+            require(previous is None or submitted != previous[0], "Ambiguous GitHub review chronology")
+            if previous is None or submitted > previous[0]:
+                latest[identity] = (submitted, review)
+        continuation = next_review_page(links, page)
+        if not continuation and len(reviews) < 100:
+            current = [review for _, review in latest.values()]
+            return all(r["state"] != "CHANGES_REQUESTED" for r in current) and any(
+                r["state"] == "APPROVED" and r["commit_id"] == head and (r.get("body") or "").strip() == marker
+                for r in current
             )
     raise PolicyError("PR review history exceeds the verified scan limit")
 
@@ -281,40 +338,53 @@ def publication_evidence(source, request, now):
     return tip
 
 
-def verify_pull(repository, config, source, number, trusted_base, reviewer_ids, bot_id, *, now=None, fetch=None):
+def verify_pull(repository, config, source, number, trusted_base, reviewer_ids, bot_id, *,
+                now=None, fetch=None, expected_head="", expected_merge=""):
     pr, candidate = current_candidate(config, number, trusted_base)
     base, merge, head = candidate[:3]
+    require(not expected_head or head == expected_head, "PR head no longer matches the event")
+    require(not expected_merge or merge == expected_merge, "PR merge candidate no longer matches the refresh input")
     if fetch is not None:
         fetch(repository, number, merge)
     operation = check_merge(repository, *candidate)
-    if operation != "promotion":
+    actor = pr.get("user") or {}
+    author = actor.get("id")
+    marker = None
+    tip = None
+    if operation == "promotion":
+        require(type(bot_id) is int and bot_id > 0 and type(author) is int
+                and author == bot_id and actor.get("type") == "Bot",
+                "Promotion PR does not belong to the configured bot")
+        require(bool(reviewer_ids), "Promotion requires authorized reviewers")
+        state = read_state(load_yaml(git(repository, "show", f"{base}:{CONTROL_PATH}")))
+        intent = state.request
+        rendered = render_promotion(repository, merge, intent.sha)
+        tip = publication_evidence(source, intent, now or datetime.now(timezone.utc))
+        check_rejection_history(config, intent)
+        marker = approval_marker(number, base, head, merge, intent, rendered)
+    else:
         surface_change = touches_deployment_surface(repository, base, merge)
         values_changed = git(repository, "show", f"{base}:{VALUES_PATH}") != git(repository, "show", f"{merge}:{VALUES_PATH}")
         if operation == "rollback" or surface_change:
-            author = (pr.get("user") or {}).get("id")
             marker = surface_review_marker(number, base, head, merge, operation)
-            require(type(author) is int and not pr.get("draft") and reviewer_ids
+            require(type(author) is int and author > 0 and reviewer_ids
                     and review_approved(config, number, head, marker, reviewer_ids, author),
                     f"Independent approval of exact Config change required. Review body: {marker}")
         if operation == "rollback" or surface_change or values_changed:
             verify_workload_surface(repository, merge)
-        require(current_candidate(config, number, trusted_base)[1] == candidate,
-                "PR candidate changed during verification")
-        return operation, merge
-    author = pr.get("user") or {}
-    require(type(bot_id) is int and bot_id > 0 and author.get("id") == bot_id and author.get("type") == "Bot",
-            "Promotion PR does not belong to the configured bot")
-    require(bool(reviewer_ids) and not pr.get("draft"), "Promotion requires a non-draft PR and authorized reviewers")
-    state = read_state(load_yaml(git(repository, "show", f"{base}:{CONTROL_PATH}")))
-    intent = state.request
-    rendered = render_promotion(repository, merge, intent.sha)
-    tip = publication_evidence(source, intent, now or datetime.now(timezone.utc))
-    check_rejection_history(config, intent)
-    marker = approval_marker(number, base, head, merge, intent, rendered)
-    require(review_approved(config, number, head, marker, reviewer_ids, bot_id),
-            f"Independent approval of exact candidate required. Review body: {marker}")
-    require(current_candidate(config, number, trusted_base)[1] == candidate
-            and source.head(SOURCE_REPOSITORY) == tip, "Protected refs or PR candidate changed during verification")
+
+    if operation == "promotion":
+        require(review_approved(config, number, head, marker, reviewer_ids, author),
+                f"Independent approval of exact candidate required. Review body: {marker}")
+    refreshed, current = current_candidate(config, number, trusted_base)
+    current_actor = refreshed.get("user") or {}
+    require(current == candidate and current_actor.get("id") == author
+            and current_actor.get("type") == actor.get("type")
+            and (tip is None or source.head(SOURCE_REPOSITORY) == tip),
+            "Protected refs or PR candidate changed during verification")
+    if marker is not None:
+        require(review_approved(config, number, head, marker, reviewer_ids, author),
+                f"Independent approval changed during verification. Review body: {marker}")
     return operation, merge
 
 
@@ -322,15 +392,24 @@ def trusted_main(argv):
     parser = argparse.ArgumentParser(description="Verify the live GitHub merge candidate using protected policy.")
     parser.add_argument("--repository", type=Path, default=Path("."))
     parser.add_argument("--pr", type=int, required=True)
+    parser.add_argument("--expected-head", default="")
+    parser.add_argument("--expected-merge", default="")
     args = parser.parse_args(argv)
     try:
         expected_ref = f"{CONFIG_REPOSITORY}/.github/workflows/trusted-promotion.yml@refs/heads/main"
         base = os.environ["GITHUB_SHA"]
-        require(os.environ["GITHUB_WORKFLOW_REF"].lower() == expected_ref
+        event = os.environ["GITHUB_EVENT_NAME"]
+        require(os.environ["GITHUB_REPOSITORY"].lower() == CONFIG_REPOSITORY
+                and os.environ["GITHUB_REF"] == "refs/heads/main"
+                and os.environ["GITHUB_REF_PROTECTED"] == "true"
+                and os.environ["GITHUB_WORKFLOW_REF"].lower() == expected_ref
                 and os.environ["GITHUB_WORKFLOW_SHA"] == base
-                and os.environ["GITHUB_EVENT_NAME"] == "pull_request_target"
+                and is_sha(base)
                 and git(args.repository, "rev-parse", "HEAD").strip() == base,
                 "Guard must run from the protected Config workflow and checkout")
+        require((event == "pull_request_target" and is_sha(args.expected_head) and not args.expected_merge)
+                or (event == "workflow_dispatch" and is_sha(args.expected_merge) and not args.expected_head),
+                "Trusted event requires its exact candidate SHA")
         token = os.environ["CONFIG_READ_TOKEN"]
         config = GitHubReader(token)
         source = GitHubReader(os.environ.get("WORKLOAD_READ_TOKEN") or token)
@@ -338,6 +417,7 @@ def trusted_main(argv):
         configured_bot = int(os.environ.get("PROMOTION_BOT_ID") or "0")
         operation, merge = verify_pull(
             args.repository, config, source, args.pr, base, reviewer_ids, configured_bot,
+            expected_head=args.expected_head, expected_merge=args.expected_merge,
             fetch=lambda repository, number, merge: fetch_candidate(repository, number, merge, token),
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError,

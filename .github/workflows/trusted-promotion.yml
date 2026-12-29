@@ -4,6 +4,16 @@ on:
   pull_request_target:
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Config pull request number
+        required: true
+        type: number
+      merge_sha:
+        description: Current synthetic merge commit SHA
+        required: true
+        type: string
 
 permissions: {}
 
@@ -14,12 +24,15 @@ jobs:
     timeout-minutes: 10
     environment: promotion-verification
     concurrency:
-      group: trusted-promotion-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      group: trusted-promotion-${{ github.event.pull_request.number || inputs.pr }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read
     steps:
+      - name: Require protected main before checkout
+        shell: bash
+        run: '[[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_REF_PROTECTED" == "true" ]]'
       - name: Check out only the protected Config base
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -35,7 +48,9 @@ jobs:
       - run: python -m pip install 'PyYAML==6.0.3'
       - name: Verify the exact GitHub merge candidate
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_MERGE: ${{ inputs.merge_sha }}
           CONFIG_READ_TOKEN: ${{ github.token }}
           WORKLOAD_READ_TOKEN: ${{ secrets.PROMOTION_WORKLOAD_READ_TOKEN }}
           REGISTRY_READ_USER: ${{ vars.PROMOTION_REGISTRY_READ_USER }}
@@ -53,4 +68,5 @@ jobs:
               docker login ghcr.io --username "$REGISTRY_READ_USER" --password-stdin
           fi
           unset REGISTRY_READ_TOKEN REGISTRY_READ_USER
-          python -B -m scripts.check_promotion --trusted-pr --pr "$PR_NUMBER"
+          python -B -m scripts.check_promotion --trusted-pr --pr "$PR_NUMBER" \
+            --expected-head "$EXPECTED_HEAD" --expected-merge "$EXPECTED_MERGE"

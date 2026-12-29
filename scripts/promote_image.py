@@ -109,7 +109,7 @@ class GitHubReader:
             headers["Authorization"] = f"Bearer {self.token}"
         return self.opener(urllib.request.Request(url, headers=headers, method="GET"), timeout=12)
 
-    def _read(self, url, *, missing=False, artifact=False):
+    def _read(self, url, *, missing=False, artifact=False, with_links=False):
         try:
             try:
                 response = self._request(url, True)
@@ -128,8 +128,9 @@ class GitHubReader:
                 response = self._request(target.geturl(), False)
             with response:
                 data = response.read(4 * 1024 * 1024 + 1)
+                links = response.headers.get_all("Link", []) if with_links else []
             require(len(data) <= 4 * 1024 * 1024, "GitHub response exceeds preview limit")
-            return data
+            return (data, links) if with_links else data
         except TimeoutError:
             raise ApiFailure("GitHub read timed out") from None
         except urllib.error.HTTPError as error:
@@ -151,8 +152,12 @@ class GitHubReader:
         require(repository in (SOURCE_REPOSITORY, CONFIG_REPOSITORY), "Unexpected GitHub repository")
         return f"https://api.github.com/repos/{repository}/{endpoint}"
 
-    def get(self, repository, endpoint, *, missing=False):
-        data = self._read(self._url(repository, endpoint), missing=missing)
+    def get(self, repository, endpoint, *, missing=False, with_links=False):
+        url = self._url(repository, endpoint)
+        if with_links:
+            data, links = self._read(url, with_links=True)
+            return json.loads(data), links
+        data = self._read(url, missing=missing)
         return None if data is None else json.loads(data)
 
     def head(self, repository):

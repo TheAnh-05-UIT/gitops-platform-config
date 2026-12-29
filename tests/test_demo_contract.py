@@ -97,7 +97,7 @@ class DemoContractTests(unittest.TestCase):
 
     def test_previous_profiles_stay_separate_from_the_demo(self):
         default = render("workload-api")
-        self.assertEqual({doc["kind"] for doc in default}, {"Deployment", "Service"})
+        self.assertEqual({doc["kind"] for doc in default}, {"Deployment", "Service", "NetworkPolicy"})
         self.assertEqual(render("demo-jobs"), [])
         for path in ("apps/workload-api/examples/private-lab.values.yaml",
                      "observability/metrics/private-workload.values.yaml"):

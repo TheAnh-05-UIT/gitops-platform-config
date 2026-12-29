@@ -23,8 +23,11 @@ ingress:
   tlsSecretName: ""
 
 networkPolicy:
-  enabled: false
-  allowedIngress: []
+  enabled: true
+  allowedIngress:
+    - namespace: observability
+      podLabels:
+        idp.example.com/metrics-collector: workload-observability
 
 namespaceBudget:
   enabled: false

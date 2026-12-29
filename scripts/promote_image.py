@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from .promotion_policy import CONFIG_REPOSITORY, WORKLOAD_API, PolicyError, is_sha, require
+from .promotion_policy import CATALOG, CONFIG_REPOSITORY, WORKLOAD_API, PolicyError, is_sha, require
 
 SAFE_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
@@ -99,7 +99,8 @@ class GitHubReader:
 
     @staticmethod
     def _url(repository, endpoint):
-        require(repository in (WORKLOAD_API.source_repository, CONFIG_REPOSITORY), "Unexpected GitHub repository")
+        require(repository in {CONFIG_REPOSITORY, *(service.source_repository for service in CATALOG.values())},
+                "Unexpected GitHub repository")
         return f"https://api.github.com/repos/{repository}/{endpoint}"
 
     def get(self, repository, endpoint, *, missing=False, with_links=False):
@@ -130,7 +131,7 @@ class GitHubReader:
             item for item in listing["artifacts"]
             if item["name"] == name and item["expired"] is False
         ]
-        if missing and not listing["artifacts"]:
+        if missing and not artifacts:
             return None
         require(len(artifacts) == 1 and listing["total_count"] == 1, "Missing or ambiguous publication artifact")
         artifact = artifacts[0]

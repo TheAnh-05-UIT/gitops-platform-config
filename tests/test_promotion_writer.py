@@ -32,7 +32,7 @@ class ReleaseBotTests(unittest.TestCase):
         self.config.file.side_effect = self.read_file
         self.config.head.return_value = BASE_SHA
         self.config.get.side_effect = self.get
-        self.runs = [{"id": 42, "run_attempt": 1}]
+        self.runs = [{"id": 42, "run_attempt": 1, "head_sha": NEXT}]
         self.source.get.side_effect = self.get_source
         self.source.receipt.side_effect = lambda *args, **kwargs: self.receipt
         self.writer.create_branch.side_effect = self.save_branch
@@ -48,7 +48,8 @@ class ReleaseBotTests(unittest.TestCase):
         if endpoint == "branches/main":
             return {"protected": True, "commit": {"sha": NEXT}}
         if endpoint.startswith("actions/workflows/ci.yml/runs?"):
-            self.assertIn(f"head_sha={NEXT}", endpoint)
+            if "per_page=1&" not in endpoint + "&":
+                self.assertIn(f"head_sha={NEXT}", endpoint)
             return {"workflow_runs": self.runs}
         self.fail(f"Unexpected read {endpoint}")
 
@@ -126,7 +127,7 @@ class ReleaseBotTests(unittest.TestCase):
     def test_rejected_or_foreign_pull_request_is_not_replaced(self):
         self.submit()
         self.pull["state"] = "closed"
-        with self.assertRaisesRegex(PolicyError, "already closed"):
+        with self.assertRaisesRegex(PolicyError, "was closed"):
             self.submit()
         self.pull.update(state="open", user={"login": "someone", "type": "User"})
         with self.assertRaisesRegex(PolicyError, "does not belong"):
@@ -134,16 +135,22 @@ class ReleaseBotTests(unittest.TestCase):
 
     def test_nothing_to_do_is_a_quiet_result(self):
         self.assertIn("no publication", (setattr(self, "runs", []), self.propose())[1])
-        self.runs = [{"id": 42, "run_attempt": 1}]
+        self.runs = [{"id": 42, "run_attempt": 1, "head_sha": NEXT}]
+        receipt, self.receipt = self.receipt, None
+        self.assertIn("no publication", self.propose())
+        self.receipt = receipt
         self.files[RECEIPT_PATH] = receipt_text(self.receipt)
         self.assertIn("released before", self.propose())
         self.files[CONTROL_PATH] = json.dumps(self.control | {"frozen": True})
         self.assertIn("frozen", self.propose())
+        del self.files[RECEIPT_PATH]
         self.files[CONTROL_PATH] = json.dumps(self.control | {
             "blocked_images": BLOCK + [{"sha": "9" * 40, "digest": DIGEST, "reason": "Same bytes"}]})
         self.assertIn("blocked", self.propose())
         self.files.update({CONTROL_PATH: json.dumps(self.control), VALUES_PATH: PINNED_CANDIDATE})
+        self.source.receipt.reset_mock()
         self.assertIn("already selected", self.propose())
+        self.source.receipt.assert_not_called()
 
     def test_image_rejected_by_a_reviewer_is_not_proposed_again(self):
         with patch("scripts.submit_promotion.publication_evidence"), \

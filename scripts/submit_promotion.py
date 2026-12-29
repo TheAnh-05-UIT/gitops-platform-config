@@ -20,7 +20,7 @@ import yaml
 from .check_promotion import publication_evidence, source_tip, stored_evidence
 from .promote_image import ApiFailure, GitHubReader, NoRedirect, RejectedImage, check_rejection_history
 from .promotion_policy import (
-    CONFIG_REPOSITORY, WORKLOAD_API, ImageIdentity, PolicyError, Request, guard, image_identity, is_sha,
+    CATALOG, CONFIG_REPOSITORY, WORKLOAD_API, ImageIdentity, PolicyError, Request, guard, image_identity, is_sha,
     load_yaml, patch_image, read_receipt, read_state, receipt_text, require,
 )
 
@@ -147,9 +147,8 @@ class GitHubPromotionWriter:
                           {"base": "main", "head": branch, "title": title, "body": body, "draft": False})
 
 
-def find_publication(source, service=WORKLOAD_API):
-    """Return the receipt of the newest successful publication for the tip of workload main."""
-    tip = source_tip(source, service)
+def find_publication(source, tip, service=WORKLOAD_API):
+    """Return the receipt of the newest successful run for this commit."""
     workflow = service.workflow.rsplit("/", 1)[1]
     query = urllib.parse.urlencode({"branch": "main", "event": "push", "head_sha": tip, "status": "success",
                                     "per_page": 20})
@@ -219,15 +218,17 @@ def propose(config, source, action, *, base, sha=None, reason="", now=None, serv
     if action == "promote":
         if state.frozen:
             return "Releases are frozen"
-        receipt = find_publication(source, service)
-        if receipt is None:
-            return "The tip of workload main has no publication yet"
-        if receipt["sha"] == current.tag:
+        # Compare commits first: the artifact of an image that is already deployed may have expired.
+        _, tip = source_tip(source, service)
+        if tip is not None and tip == current.tag:
             return "The newest image is already selected"
+        if tip is not None and stored(tip) is not None:
+            return "The newest image was released before; publish a new commit"
+        receipt = None if tip is None else find_publication(source, tip, service)
+        if receipt is None:
+            return "The newest commit has no publication receipt"
         if any(block.sha == receipt["sha"] or block.digest == receipt["digest"] for block in state.blocks):
             return "The newest image is blocked; use a re-promotion"
-        if stored(receipt["sha"]) is not None:
-            return "The newest image was released before; publish a new commit"
         proposal = plan_release(control, values, receipt, "promote",
                                 reason or f"Automatic proposal for publication run {receipt['run_id']}.", service)
         publication_evidence(source, proposal.request, receipt, now or datetime.now(timezone.utc), service)
@@ -257,7 +258,7 @@ def submit(config, writer, proposal, bot_login, base):
     pulls = config.get(CONFIG_REPOSITORY, f"pulls?{query}")
     require(isinstance(pulls, list) and len(pulls) <= 1, "Ambiguous release pull request history")
     if pulls:
-        require(pulls[0]["state"] == "open", "This release was already closed by a reviewer")
+        require(pulls[0]["state"] == "open", f"Pull request #{pulls[0]['number']} was closed. Reopen it to continue")
         return _verify_pull(pulls[0], proposal.branch, bot_login)
 
     def same_base():
@@ -284,6 +285,7 @@ def submit(config, writer, proposal, bot_login, base):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--action", choices=("promote", "rollback", "repromote"), default="promote")
+    parser.add_argument("--service", choices=("all", *CATALOG), default="all")
     parser.add_argument("--sha", default="", help="Image source commit for a rollback or re-promotion")
     parser.add_argument("--reason", default="", help="Reviewed reason, required for a rollback or re-promotion")
     options = parser.parse_args()
@@ -296,16 +298,29 @@ def main():
         protected = config.get(CONFIG_REPOSITORY, "branches/main")
         require(protected.get("protected") is True, "Config main is not protected")
         base = config.head(CONFIG_REPOSITORY)
-        proposal = propose(config, source, options.action, base=base, sha=options.sha, reason=options.reason)
-        if isinstance(proposal, str):
-            print(f"Nothing to do: {proposal}")
-            return
-        number = submit(config, writer, proposal, os.environ.get("PROMOTION_BOT_LOGIN", ""), base)
-    except PolicyError as error:
-        parser.exit(1, f"Promotion proposal stopped: {error}\n")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        parser.exit(1, "Promotion proposal unconfirmed; run the same action again\n")
-    print(f"Release pull request #{number}: {proposal.title}")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        parser.exit(1, f"Promotion proposal stopped: {error if isinstance(error, PolicyError) else 'GitHub is unreadable'}\n")
+    if options.action != "promote" and options.service == "all":
+        parser.error("Name one service for a rollback or re-promotion")
+    failed = False
+    for name in CATALOG if options.service == "all" else [options.service]:
+        # One broken service must not stop the releases of the others.
+        try:
+            proposal = propose(config, source, options.action, base=base, sha=options.sha, reason=options.reason,
+                               service=CATALOG[name])
+            if isinstance(proposal, str):
+                print(f"{name}: nothing to do. {proposal}.")
+                continue
+            number = submit(config, writer, proposal, os.environ.get("PROMOTION_BOT_LOGIN", ""), base)
+            print(f"{name}: release pull request #{number}. {proposal.title}")
+        except PolicyError as error:
+            failed = True
+            print(f"{name}: stopped. {error}")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            failed = True
+            print(f"{name}: unconfirmed. Run the same action again.")
+    if failed:
+        parser.exit(1)
 
 
 if __name__ == "__main__":

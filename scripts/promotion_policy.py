@@ -7,8 +7,8 @@ from typing import Any
 
 import yaml
 
-CONFIG_REPOSITORY = "theanh-05-uit/gitops-platform-config"
-RECEIPTS_ROOT = "promotion/receipts/"
+from .service_catalog import CATALOG, CONFIG_REPOSITORY, RECEIPTS_ROOT, UNRELEASED
+
 SCANNER_VERSION = "v0.76.2"
 IMAGE_MANIFESTS = {
     "application/vnd.oci.image.manifest.v1+json",
@@ -16,42 +16,8 @@ IMAGE_MANIFESTS = {
 }
 
 
-@dataclass(frozen=True)
-class Service:
-    name: str
-    source_repository: str
-    image_repository: str
-    workflow: str
-    required_blocks: tuple[str, ...] = ()
-
-    @property
-    def chart_path(self):
-        return f"apps/{self.name}"
-
-    @property
-    def values_path(self):
-        return f"{self.chart_path}/values.yaml"
-
-    @property
-    def control_path(self):
-        return f"promotion/{self.name}.yaml"
-
-    @property
-    def application_path(self):
-        return f"argocd/applications/{self.name}.yaml"
-
-    def receipt_path(self, sha):
-        return f"{RECEIPTS_ROOT}{self.name}/{sha}.json"
-
-
-REVERTED_SHA = "2dd86b7d8237da0ae37878ae99bc9cf983e3a9d0"
-WORKLOAD_API = Service(
-    name="workload-api",
-    source_repository="theanh-05-uit/gitops-platform-workload-api",
-    image_repository="ghcr.io/theanh-05-uit/gitops-platform-workload-api",
-    workflow=".github/workflows/ci.yml",
-    required_blocks=(REVERTED_SHA,),
-)
+WORKLOAD_API = CATALOG["workload-api"]
+REVERTED_SHA, = WORKLOAD_API.required_blocks
 SOURCE_REPOSITORY = WORKLOAD_API.source_repository
 IMAGE_REPOSITORY = WORKLOAD_API.image_repository
 WORKFLOW = WORKLOAD_API.workflow
@@ -304,6 +270,7 @@ def guard(base, proposed, old_values, new_values, paths, rollback_targets=frozen
         return "control"
     if proposed.frozen:
         require(paths == {service.control_path, service.values_path}, "Rollback must change only image and control")
+        require(new_tag != UNRELEASED, "Rollback needs a released image")
         require(proposed.request is None, "Rollback must freeze and clear the request")
         added = proposed.blocks[len(base.blocks):]
         require(all(old == new or old.sha == old_tag for old, new in zip(base.blocks, retained)),

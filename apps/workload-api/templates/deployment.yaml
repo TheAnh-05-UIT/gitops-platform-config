@@ -1,18 +1,50 @@
+{{- /* An all-zero tag means that the service has no release yet. */}}
+{{- if ne .Values.image.tag "0000000000000000000000000000000000000000" }}
+{{- $canary := .Values.canary | default dict }}
+{{- $postgres := .Values.postgres | default dict }}
+{{- if $canary.enabled }}
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+{{- else }}
 apiVersion: apps/v1
 kind: Deployment
+{{- end }}
 metadata:
-  name: workload-api
+  name: {{ .Chart.Name }}
 spec:
-  {{- if not .Values.autoscaling.enabled }}
+  {{- if not (dig "enabled" false (.Values.autoscaling | default dict)) }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: workload-api
+      app.kubernetes.io/name: {{ .Chart.Name }}
+  {{- if $canary.enabled }}
+  progressDeadlineSeconds: 120
+  progressDeadlineAbort: true
+  strategy:
+    canary:
+      maxUnavailable: 0
+      maxSurge: 1
+      canaryMetadata:
+        labels:
+          idp.example.com/track: canary
+      stableMetadata:
+        labels:
+          idp.example.com/track: stable
+      steps:
+        - setWeight: {{ $canary.weight }}
+        - analysis:
+            templates:
+              - templateName: {{ .Chart.Name }}
+            args:
+              - name: canary-hash
+                valueFrom:
+                  podTemplateHashValue: Latest
+  {{- end }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: workload-api
+        app.kubernetes.io/name: {{ .Chart.Name }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -26,17 +58,35 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      {{- if .Values.disruptionBudget.enabled }}
+      {{- if dig "enabled" false (.Values.disruptionBudget | default dict) }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              app.kubernetes.io/name: workload-api
+              app.kubernetes.io/name: {{ .Chart.Name }}
+      {{- end }}
+      {{- with .Values.migration }}
+      initContainers:
+        - name: migrate
+          {{- if hasKey $.Values.image "digest" }}
+          image: "{{ $.Values.image.repository }}@{{ $.Values.image.digest }}"
+          {{- else }}
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          {{- end }}
+          command: {{ toJson .command }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- include "service.databaseEnv" $ | nindent 10 }}
+          resources:
+            {{- toYaml $.Values.resources | nindent 12 }}
       {{- end }}
       containers:
-        - name: workload-api
+        - name: {{ .Chart.Name }}
           {{- if hasKey .Values.image "digest" }}
           image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
           {{- else }}
@@ -61,11 +111,20 @@ spec:
               path: /healthz
               port: http
             periodSeconds: 5
+          # Liveness covers only the process. A failed dependency must not restart every Pod.
           livenessProbe:
+            {{- with .Values.livenessPath }}
             httpGet:
-              path: /healthz
+              path: {{ . }}
               port: http
+            {{- else }}
+            tcpSocket:
+              port: http
+            {{- end }}
             periodSeconds: 10
+          {{- if $postgres.enabled }}
+          {{- include "service.databaseEnv" . | nindent 10 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -75,3 +134,4 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+{{- end }}

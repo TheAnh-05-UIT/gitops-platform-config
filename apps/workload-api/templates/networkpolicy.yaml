@@ -1,12 +1,12 @@
-{{- if .Values.networkPolicy.enabled }}
+{{- if dig "enabled" false (.Values.networkPolicy | default dict) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: workload-api
+  name: {{ .Chart.Name }}
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: workload-api
+      app.kubernetes.io/name: {{ .Chart.Name }}
   policyTypes: ["Ingress", "Egress"]
   {{- if .Values.networkPolicy.allowedIngress }}
   ingress:
@@ -25,5 +25,28 @@ spec:
   {{- else }}
   ingress: []
   {{- end }}
+  {{- if dig "enabled" false (.Values.postgres | default dict) }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .Chart.Name }}-postgres
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+  {{- else }}
   egress: []
+  {{- end }}
 {{- end }}

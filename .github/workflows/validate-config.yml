@@ -45,7 +45,9 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: trusted-policy
           persist-credentials: false
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            catalog
 
       - name: Install Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
@@ -60,14 +62,13 @@ jobs:
       - name: Install YAML parser
         run: python -m pip install 'PyYAML==6.0.3'
 
-      - name: Lint Helm chart
-        run: helm lint ./apps/workload-api
-
-      - name: Render Kubernetes manifests
-        run: helm template workload-api ./apps/workload-api > rendered.yaml
-
-      - name: Check deployment policies
-        run: python trusted-policy/scripts/check_deployment_policies.py rendered.yaml
+      - name: Lint, render and check every service
+        run: |
+          for service in $(python -B -m scripts.service_catalog names); do
+            helm lint "apps/$service"
+            helm template "$service" "apps/$service" > rendered.yaml
+            python trusted-policy/scripts/check_deployment_policies.py rendered.yaml
+          done
 
       # Early feedback without credentials. The trusted workflow makes the decision.
       - name: Check release structure
@@ -80,4 +81,3 @@ jobs:
         run: >-
           python -B -m scripts.check_promotion --repository .. --base "$BASE" --merge "$GITHUB_SHA"
           --head "$HEAD" --head-ref "$HEAD_REF" --head-repository "$HEAD_REPOSITORY"
-          --rendered ../rendered.yaml

@@ -1,0 +1,19 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-api
+  namespace: argocd
+spec:
+  project: workload-lab
+  source:
+    repoURL: https://github.com/theanh-05-uit/gitops-platform-config.git
+    targetRevision: main
+    path: apps/orders-api
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: workloads
+  syncPolicy:
+    automated:
+      enabled: true
+      prune: true
+      selfHeal: true

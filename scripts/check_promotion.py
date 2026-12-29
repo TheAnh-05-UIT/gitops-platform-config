@@ -19,19 +19,22 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 
 from .promotion_policy import (
-    CONFIG_REPOSITORY, RECEIPTS_ROOT, WORKLOAD_API, PolicyError, guard, image_identity, is_sha, load_yaml,
+    CATALOG, CONFIG_REPOSITORY, RECEIPTS_ROOT, UNRELEASED, WORKLOAD_API, PolicyError, guard, image_identity, is_sha, load_yaml,
     match_receipt, read_receipt, read_state, receipt_text, require, validate_rendered,
 )
+from .service_catalog import CATALOG_PATH, parse_catalog
 from .check_deployment_policies import check_deployment
 from .promote_image import GitHubReader, check_rejection_history, registry_digest, verify_run
 
+# Every caller of the reusable workflow names its job "release".
 PUBLISH_JOBS = {
-    "Build and smoke": {"Build image", "Test HTTP endpoints", "Upload tested image"},
-    "Scan image": {"Verify image archive", "Scan image with Trivy", "Scan image secrets",
-                   "Generate SBOM from tested image", "Upload image SBOM"},
-    "Publish image": {"Verify image archive", "Load the scanned image", "Publish image to GHCR",
-                       "Upload verified publication receipt"},
+    "release / Build and smoke": {"Build image", "Test the running image", "Upload tested image"},
+    "release / Scan image": {"Verify image archive", "Scan image with Trivy", "Scan image secrets",
+                             "Generate SBOM from tested image", "Upload image SBOM"},
+    "release / Publish image": {"Verify image archive", "Load the scanned image", "Publish image to GHCR",
+                                "Upload verified publication receipt"},
 }
+
 
 def git(repository, *args):
     try:
@@ -53,8 +56,12 @@ def check_merge(repository, base, merge, head, head_ref, head_repository, render
     require(all(map(is_sha, (base, merge, head))), "Expected immutable Git commit SHAs")
     parents = git(repository, "rev-list", "--parents", "-n", "1", merge).split()
     require(parents == [merge, base, head], "Merge candidate does not match the trusted base and PR head")
-    status = git(repository, "diff", "--no-renames", "--name-status", "-z", base, merge).split("\0")
-    changes = dict(zip(status[1::2], status[::2]))
+    raw = git(repository, "diff", "--no-renames", "--raw", "--no-abbrev", "-z", base, merge).split("\0")
+    entries = {path: entry.split() for entry, path in zip(raw[::2], raw[1::2])}
+    changes = {path: entry[4] for path, entry in entries.items()}
+    require(all(entry[1] in ("100644", "000000") for path, entry in entries.items()
+                if path.startswith(("promotion/", "catalog/")) or path == service.values_path),
+            "Release files must be regular files")
     require(all(kind == "A" for path, kind in changes.items() if path.startswith(RECEIPTS_ROOT)),
             "Stored receipts cannot be changed or removed")
     old = git(repository, "show", f"{base}:{service.values_path}")
@@ -82,6 +89,37 @@ def check_merge(repository, base, merge, head, head_ref, head_repository, render
     return operation
 
 
+def check_candidate(repository, base, merge, head, head_ref, head_repository):
+    """Return the one service that this change releases or controls, and the operation."""
+    candidate = (base, merge, head, head_ref, head_repository)
+    operations = {name: check_merge(repository, *candidate, service=service) for name, service in CATALOG.items()}
+    active = [name for name, operation in operations.items() if operation != "unchanged-image"]
+    require(len(active) <= 1, "Change the image or control of one service per pull request")
+    if active:
+        return CATALOG[active[0]], operations[active[0]]
+    paths = git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0")
+    require(not any(path.startswith(RECEIPTS_ROOT) for path in paths), "Receipts are written only by a release")
+    if CATALOG_PATH in paths:
+        check_catalog_change(repository, merge)
+    return None, "unchanged-image"
+
+
+def check_catalog_change(repository, merge):
+    """A new service starts without an image, so its first image must pass a normal release."""
+    try:
+        services = parse_catalog(git(repository, "show", f"{merge}:{CATALOG_PATH}"))
+    except (ValueError, TypeError, AttributeError, yaml.YAMLError):
+        raise PolicyError("Invalid service catalog") from None
+    for name, service in CATALOG.items():
+        require(services.get(name) == service, "A catalog entry in use cannot be changed or removed")
+    for name in services.keys() - CATALOG.keys():
+        service = services[name]
+        image = image_identity(git(repository, "show", f"{merge}:{service.values_path}"), service)
+        state = read_state(load_yaml(git(repository, "show", f"{merge}:{service.control_path}")), service)
+        require(image.tag == UNRELEASED and image.digest is None and state.generation == 0 and state.request is None,
+                "A new service must start without an image")
+
+
 def approval_marker(number, base, head, merge, intent, rendered_image, service=WORKLOAD_API):
     request = intent if isinstance(intent, dict) else asdict(intent)
     binding = {
@@ -105,10 +143,16 @@ def surface_review_marker(number, base, head, merge, operation):
     return "config-surface-approval-sha256:" + hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
 
 
+def is_documentation(path):
+    """Helm renders every file in templates, so a Markdown file there is a manifest."""
+    return path.endswith(".md") and "templates" not in path.lower().split("/")
+
+
 def touches_deployment_surface(repository, base, merge):
+    values = {service.values_path for service in CATALOG.values()}
     paths = git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0")
-    return any(path != WORKLOAD_API.values_path and path.startswith(("apps/", "argocd/", "scripts/", ".github/workflows/", "promotion/"))
-               and not path.lower().endswith(".md") for path in paths)
+    return any(path not in values and path.startswith(("apps/", "catalog/", "argocd/", "scripts/", ".github/workflows/", "promotion/"))
+               and not is_documentation(path) for path in paths)
 
 
 def verify_workload_surface(repository, merge, *, expected_tag=None, service=WORKLOAD_API):
@@ -155,7 +199,14 @@ def verify_workload_surface(repository, merge, *, expected_tag=None, service=WOR
 
 
 def _verify_workload_manifests(manifests, image, service):
-    required = {("apps/v1", "Deployment", service.name), ("v1", "Service", service.name)}
+    # Values may choose a canary Rollout and a lab database. Nothing else may own Pods.
+    owners = [obj for obj in manifests if obj.get("kind") in ("Deployment", "Rollout")]
+    postgres = f"{service.name}-postgres"
+    required = {("v1", "Service", service.name)}
+    if image.tag != UNRELEASED:
+        require(len(owners) == 1, "Candidate chart renders an unexpected object")
+        required.add(("argoproj.io/v1alpha1", "Rollout", service.name) if owners[0]["kind"] == "Rollout"
+                     else ("apps/v1", "Deployment", service.name))
     allowed = required | {
         ("networking.k8s.io/v1", "Ingress", service.name),
         ("autoscaling/v2", "HorizontalPodAutoscaler", service.name),
@@ -163,18 +214,32 @@ def _verify_workload_manifests(manifests, image, service):
         ("networking.k8s.io/v1", "NetworkPolicy", service.name),
         ("v1", "ResourceQuota", f"{service.name}-budget"),
         ("v1", "LimitRange", f"{service.name}-budget"),
+        ("argoproj.io/v1alpha1", "AnalysisTemplate", service.name),
+        ("v1", "Service", postgres), ("apps/v1", "StatefulSet", postgres),
+        ("networking.k8s.io/v1", "NetworkPolicy", postgres),
     }
     identities = {(obj.get("apiVersion"), obj.get("kind"), obj.get("metadata", {}).get("name"))
                   for obj in manifests}
     require(len(identities) == len(manifests) and required <= identities <= allowed
             and all(obj.get("metadata", {}).get("namespace", "workloads") == "workloads" for obj in manifests),
             "Candidate chart renders an unexpected object")
-    validate_rendered(manifests, image, service)
-    deployment = next(obj for obj in manifests if obj["kind"] == "Deployment")
-    pod = deployment["spec"]["template"]["spec"]
-    require(len(pod["containers"]) == 1 and not pod.get("initContainers") and not pod.get("ephemeralContainers"),
-            "Candidate chart renders an unexpected container")
-    require(not check_deployment(deployment), "Candidate Deployment fails the protected security policy")
+    for obj in manifests:
+        if obj["kind"] not in ("Deployment", "Rollout", "StatefulSet"):
+            continue
+        pod = obj["spec"]["template"]["spec"]
+        first = pod.get("initContainers") or []
+        require(len(pod["containers"]) == 1 and not pod.get("ephemeralContainers"),
+                "Candidate chart renders an unexpected container")
+        if obj["kind"] == "StatefulSet":
+            require(not first and re.fullmatch(r"docker\.io/library/postgres@sha256:[0-9a-f]{64}",
+                                               pod["containers"][0]["image"]),
+                    "Candidate database must be the pinned PostgreSQL image")
+        else:
+            require([(item["name"], item["image"]) for item in first] in ([], [("migrate", image.reference)]),
+                    "Candidate chart renders an unexpected container")
+        require(not check_deployment(obj), "Candidate workload fails the protected security policy")
+    if image.tag != UNRELEASED:
+        validate_rendered(manifests, image, service)
 
 
 def current_candidate(config, number, trusted_base):
@@ -330,7 +395,7 @@ def publication_evidence(source, request, committed, now, service=WORKLOAD_API):
         valid_time = False
     require(valid_time, "Publication receipt is stale or outside the trusted workflow attempt")
     tip = source_tip(source, service)
-    require(request.sha == tip, "Release source is no longer the tip of workload main")
+    require(request.sha == tip[1], "A newer commit of this service exists on workload main")
     registry_digest(request, media_type=receipt["media_type"], image_id=receipt["image_id"], service=service)
     return tip
 
@@ -342,30 +407,34 @@ def stored_evidence(source, request, receipt, service=WORKLOAD_API):
     """
     match_receipt(request, receipt)
     tip = source_tip(source, service)
-    if request.sha != tip:
-        comparison = source.get(service.source_repository, f"compare/{request.sha}...{tip}")
+    if request.sha != tip[0]:
+        comparison = source.get(service.source_repository, f"compare/{request.sha}...{tip[0]}")
         require(comparison["merge_base_commit"]["sha"] == request.sha, "Release source is not part of workload main")
     registry_digest(request, media_type=receipt["media_type"], image_id=receipt["image_id"], service=service)
     return tip
 
 
 def source_tip(source, service):
+    """Return the tip of protected main and the newest commit that started this service's workflow."""
     protected = source.get(service.source_repository, "branches/main")
     require(protected.get("protected") is True, "Workload main is not protected")
-    tip = protected["commit"]["sha"]
-    require(is_sha(tip), "Missing workload main SHA")
+    workflow = service.workflow.rsplit("/", 1)[1]
+    listing = source.get(service.source_repository, f"actions/workflows/{workflow}/runs?branch=main&event=push&per_page=1")
+    newest = [run["head_sha"] for run in listing["workflow_runs"]]
+    tip = (protected["commit"]["sha"], newest[0] if newest else None)
+    require(is_sha(tip[0]) and (newest == [] or is_sha(tip[1])), "Missing workload main SHA")
     return tip
 
 
 def verify_pull(repository, config, source, number, trusted_base, reviewer_ids, bot_id, *,
-                now=None, fetch=None, expected_head="", expected_merge="", service=WORKLOAD_API):
+                now=None, fetch=None, expected_head="", expected_merge=""):
     pr, candidate = current_candidate(config, number, trusted_base)
     base, merge, head = candidate[:3]
     require(not expected_head or head == expected_head, "PR head no longer matches the event")
     require(not expected_merge or merge == expected_merge, "PR merge candidate no longer matches the refresh input")
     if fetch is not None:
         fetch(repository, number, merge)
-    operation = check_merge(repository, *candidate, service=service)
+    service, operation = check_candidate(repository, *candidate)
     actor = pr.get("user") or {}
     author = actor.get("id")
     marker = None
@@ -388,15 +457,16 @@ def verify_pull(repository, config, source, number, trusted_base, reviewer_ids, 
         marker = approval_marker(number, base, head, merge, intent, rendered, service)
     else:
         surface_change = touches_deployment_surface(repository, base, merge)
-        values_changed = (git(repository, "show", f"{base}:{service.values_path}")
-                          != git(repository, "show", f"{merge}:{service.values_path}"))
+        changed = [item for item in CATALOG.values()
+                   if git(repository, "show", f"{base}:{item.values_path}")
+                   != git(repository, "show", f"{merge}:{item.values_path}")]
         if operation == "rollback" or surface_change:
             marker = surface_review_marker(number, base, head, merge, operation)
             require(type(author) is int and author > 0 and reviewer_ids
                     and review_approved(config, number, head, marker, reviewer_ids, author),
                     f"Independent approval of exact Config change required. Review body: {marker}")
-        if operation == "rollback" or surface_change or values_changed:
-            verify_workload_surface(repository, merge, service=service)
+        for item in CATALOG.values() if surface_change else changed:
+            verify_workload_surface(repository, merge, service=item)
 
     if operation == "release":
         require(review_approved(config, number, head, marker, reviewer_ids, author),
@@ -405,7 +475,7 @@ def verify_pull(repository, config, source, number, trusted_base, reviewer_ids, 
     current_actor = refreshed.get("user") or {}
     require(current == candidate and current_actor.get("id") == author
             and current_actor.get("type") == actor.get("type")
-            and (tip is None or source.head(service.source_repository) == tip),
+            and (tip is None or source_tip(source, service) == tip),
             "Protected refs or PR candidate changed during verification")
     if marker is not None:
         require(review_approved(config, number, head, marker, reviewer_ids, author),
@@ -463,11 +533,10 @@ def main():
     parser.add_argument("--head", required=True)
     parser.add_argument("--head-ref", required=True)
     parser.add_argument("--head-repository", required=True)
-    parser.add_argument("--rendered", required=True, type=Path)
     args = parser.parse_args()
     try:
-        result = check_merge(args.repository, args.base, args.merge, args.head, args.head_ref, args.head_repository,
-                             args.rendered.read_text(encoding="utf-8-sig"))
+        _, result = check_candidate(args.repository, args.base, args.merge, args.head, args.head_ref,
+                                    args.head_repository)
     except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as error:
         message = str(error) if isinstance(error, PolicyError) else "Invalid or unreadable merge inputs"
         parser.exit(1, f"Promotion guard blocked: {message}\n")

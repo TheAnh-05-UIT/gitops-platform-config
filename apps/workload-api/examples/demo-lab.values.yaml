@@ -1,0 +1,30 @@
+ingress:
+  enabled: true
+  className: traefik
+  host: workload.lab.example.internal
+  tlsSecretName: workload-api-lab-tls
+networkPolicy:
+  enabled: true
+  allowedIngress:
+    - namespace: kube-system
+      podLabels:
+        app.kubernetes.io/name: traefik
+    - namespace: observability
+      podLabels:
+        idp.example.com/metrics-collector: workload-observability
+    - namespace: workloads
+      podLabels:
+        app.kubernetes.io/name: demo-probe-worker
+        idp.example.com/demo-probe: "true"
+    - namespace: workloads
+      podLabels:
+        app.kubernetes.io/name: demo-availability-batch
+        idp.example.com/demo-probe: "true"
+namespaceBudget:
+  enabled: true
+autoscaling:
+  enabled: true
+  minReplicas: 2
+disruptionBudget:
+  enabled: true
+  eligibleNodes: 2

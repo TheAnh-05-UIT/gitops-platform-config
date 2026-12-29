@@ -2,12 +2,26 @@
 {{- if ne .Release.Namespace "workloads" }}
 {{- fail "demo-jobs must run in the approved workloads namespace" }}
 {{- end }}
-{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.imageDigest) }}
+{{- $repo := "ghcr.io/theanh-05-uit/gitops-platform-workload-api" }}
+{{- $digest := .Values.imageDigest }}
+{{- $placement := .Values.placementRegion }}
+{{- if hasKey .Values "image" }}
+{{- if or $digest $placement }}
+{{- fail "demo-jobs cannot mix canonical workload values with standalone overrides" }}
+{{- end }}
+{{- if or (ne .Values.image.repository $repo) (not (regexMatch "^[0-9a-f]{40}$" (.Values.image.tag | default ""))) }}
+{{- fail "demo-jobs requires the canonical workload repository and source SHA" }}
+{{- end }}
+{{- $digest = .Values.image.digest | default "" }}
+{{- $placement = index (.Values.nodeSelector | default dict) "idp.example.com/region" | default "" }}
+{{- end }}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) }}
 {{- fail "demo-jobs requires the independently verified image digest" }}
 {{- end }}
-{{- if not (regexMatch "^[a-z][a-z0-9-]{0,61}[a-z0-9]$" .Values.placementRegion) }}
+{{- if not (regexMatch "^[a-z][a-z0-9-]{0,61}[a-z0-9]$" $placement) }}
 {{- fail "demo-jobs requires an approved placement region" }}
 {{- end }}
+{{- $image := printf "%s@%s" $repo $digest }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,7 +37,7 @@ spec:
         app.kubernetes.io/name: demo-probe-worker
         idp.example.com/demo-probe: "true"
     spec:
-      {{- include "demo-jobs.pod" (dict "values" .Values "role" "worker") | nindent 6 }}
+      {{- include "demo-jobs.pod" (dict "image" $image "placement" $placement "role" "worker") | nindent 6 }}
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -47,7 +61,7 @@ spec:
             idp.example.com/demo-probe: "true"
         spec:
           restartPolicy: Never
-          {{- include "demo-jobs.pod" (dict "values" .Values "role" "batch") | nindent 10 }}
+          {{- include "demo-jobs.pod" (dict "image" $image "placement" $placement "role" "batch") | nindent 10 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

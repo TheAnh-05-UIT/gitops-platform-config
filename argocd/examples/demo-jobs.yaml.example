@@ -27,13 +27,13 @@ spec:
   project: demo-jobs
   source:
     repoURL: https://github.com/theanh-05-uit/gitops-platform-config.git
-    targetRevision: main
+    targetRevision: "<reviewed-config-commit>"
     path: apps/demo-jobs
     helm:
+      valueFiles:
+        - ../workload-api/values.yaml
       valuesObject:
         enabled: true
-        imageDigest: "<approved-single-image-digest>"
-        placementRegion: "<approved-placement-label>"
   destination:
     server: https://kubernetes.default.svc
     namespace: workloads

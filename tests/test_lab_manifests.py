@@ -7,7 +7,7 @@ import unittest
 import yaml
 
 from scripts.check_deployment_policies import check_deployment
-from scripts.promotion_policy import image_tag, patch_tag, validate_rendered
+from scripts.promotion_policy import ImageIdentity, image_identity, patch_image, validate_rendered
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,18 +43,22 @@ class LabManifestsTest(unittest.TestCase):
         pod = spec["template"]["spec"]
         container = pod["containers"][0]
         values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(container["image"], f"{values['image']['repository']}:{values['image']['tag']}")
+        self.assertEqual(container["image"], f"{values['image']['repository']}@{values['image']['digest']}")
         self.assertEqual(pod["nodeSelector"], values["nodeSelector"])
         self.assertEqual(container["resources"], values["resources"])
         self.assertEqual(documents["Service"]["spec"]["type"], "ClusterIP")
         self.assertEqual(documents["Service"]["spec"]["ports"][0]["targetPort"], "http")
         self.assertEqual(check_deployment(deployment), [])
 
-    def test_promotion_patch_changes_only_the_tag_and_still_renders_the_trusted_contract(self):
+    def test_promotion_patch_changes_only_the_image_pair_and_renders_the_pinned_digest(self):
         original = (CHART / "values.yaml").read_text(encoding="utf-8")
-        candidate = "a" * 40
-        patched = patch_tag(original, candidate)
-        self.assertEqual(patch_tag(patched, image_tag(original)), original)
+        candidate = ImageIdentity("a" * 40, "sha256:" + "b" * 64)
+        patched = patch_image(original, candidate)
+        before, after = yaml.safe_load(original), yaml.safe_load(patched)
+        self.assertEqual(after, before | {"image": before["image"] | {
+            "tag": candidate.tag, "digest": candidate.digest,
+        }})
+        self.assertEqual(patch_image(patched, image_identity(original)), original)
         with tempfile.TemporaryDirectory() as directory:
             values = Path(directory) / "values.yaml"
             values.write_text(patched, encoding="utf-8")

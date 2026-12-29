@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from scripts.promotion_policy import (
     CONFIG_REPOSITORY, CONTROL_PATH, IMAGE_REPOSITORY, REVERTED_SHA, VALUES_PATH, PolicyError,
-    guard, patch_tag, read_state, validate_rendered,
+    guard, image_identity, patch_tag, read_state, validate_rendered,
 )
 from scripts.check_promotion import check_merge
 from scripts.promote_image import (
@@ -20,13 +20,21 @@ from scripts.promote_image import (
 )
 
 
-BASE = Path("apps/workload-api/values.yaml").read_bytes().decode()
 V1 = "97172600d3b87dded805e942d6e247190a0827e1"
 NEXT = "a" * 40
 DIGEST = "sha256:" + "b" * 64
 BASE_SHA = "c" * 40
 SOURCE = "theanh-05-uit/gitops-platform-workload-api"
 BLOCK = [{"sha": REVERTED_SHA, "digest": None, "reason": "Config PR #3"}]
+LEGACY_BASE = (
+    f'image:\n  repository: "{IMAGE_REPOSITORY}"\n  tag: "{V1}"\n'
+    'replicaCount: 2\nnodeSelector:\n  idp.example.com/region: ap-southeast-1\n'
+)
+PINNED_BASE = (Path(__file__).resolve().parents[1] / VALUES_PATH).read_bytes().decode()
+PINNED_IMAGE = image_identity(PINNED_BASE)
+PINNED_CANDIDATE = PINNED_BASE.replace(f'tag: "{PINNED_IMAGE.tag}"', f'tag: "{NEXT}"').replace(
+    f'digest: "{PINNED_IMAGE.digest}"', f'digest: "{DIGEST}"',
+)
 
 
 def request(sha=NEXT, generation=1, mode="promote", **overrides):
@@ -70,11 +78,11 @@ class PromotionTests(unittest.TestCase):
         self.state = control(self.candidate, 1)
         self.proof = evidence(self.candidate)
 
-    def preview(self, values=BASE, **kwargs):
+    def preview(self, values=LEGACY_BASE, **kwargs):
         return plan(self.state, self.candidate["id"], values, self.proof, **kwargs)
 
     def test_success_changes_only_the_tag_and_preserves_crlf(self):
-        values = BASE.replace("\r\n", "\n").replace("\n", "\r\n")
+        values = LEGACY_BASE.replace("\n", "\r\n")
         preview = self.preview(values)
         self.assertEqual(preview.action, "propose")
         self.assertEqual(preview.branch, f"promotion/workload-api/g1-{NEXT}")
@@ -83,7 +91,17 @@ class PromotionTests(unittest.TestCase):
                                head_ref=preview.branch), "promotion")
 
     def test_already_selected(self):
-        self.assertEqual(self.preview(patch_tag(BASE, NEXT)).action, "no-op")
+        self.assertEqual(self.preview(patch_tag(LEGACY_BASE, NEXT)).action, "no-op")
+
+    def test_pinned_preview_proposes_exact_pair_and_then_becomes_noop(self):
+        candidate = request(expected_tag=PINNED_IMAGE.tag)
+        state = control(candidate, 1)
+        proof = evidence(candidate)
+        proposed = plan(state, candidate["id"], PINNED_BASE, proof)
+        self.assertEqual((proposed.action, proposed.values), ("propose", PINNED_CANDIDATE))
+        self.assertEqual(guard(state, state, PINNED_BASE, proposed.values, {VALUES_PATH},
+                               head_ref=proposed.branch), "promotion")
+        self.assertEqual(plan(state, candidate["id"], proposed.values, proof).action, "no-op")
 
     def test_missing_invalid_and_mismatched_evidence(self):
         for change in (
@@ -110,9 +128,9 @@ class PromotionTests(unittest.TestCase):
     def test_stale_generation_and_unexpected_config(self):
         newer = control(request(generation=2), 2)
         with self.assertRaises(PolicyError):
-            plan(newer, self.candidate["id"], BASE, self.proof)
+            plan(newer, self.candidate["id"], LEGACY_BASE, self.proof)
         with self.assertRaises(PolicyError):
-            self.preview(patch_tag(BASE, "d" * 40))
+            self.preview(patch_tag(LEGACY_BASE, "d" * 40))
 
     def test_reverted_sha_requires_explicit_repromotion(self):
         rejected = request(REVERTED_SHA)
@@ -121,37 +139,37 @@ class PromotionTests(unittest.TestCase):
         admitted = request(REVERTED_SHA, mode="repromote")
         state = control(admitted, 1)
         proof = evidence(admitted) | {"source_tip": NEXT, "ancestor": True}
-        self.assertEqual(plan(state, admitted["id"], BASE, proof).action, "propose")
+        self.assertEqual(plan(state, admitted["id"], LEGACY_BASE, proof).action, "propose")
         with self.assertRaises(PolicyError):
             control(admitted | {"replaces_blocks": []}, 1)
 
     def test_approval_cannot_be_created_in_its_own_image_pr(self):
         with self.assertRaises(PolicyError):
-            guard(control(), self.state, BASE, patch_tag(BASE, NEXT), {VALUES_PATH, CONTROL_PATH})
-        self.assertEqual(guard(control(), self.state, BASE, BASE, {CONTROL_PATH}), "admission")
+            guard(control(), self.state, LEGACY_BASE, patch_tag(LEGACY_BASE, NEXT), {VALUES_PATH, CONTROL_PATH})
+        self.assertEqual(guard(control(), self.state, LEGACY_BASE, LEGACY_BASE, {CONTROL_PATH}), "admission")
         with self.assertRaises(PolicyError):
-            guard(self.state, self.state, BASE, patch_tag(BASE, NEXT), {VALUES_PATH, "chart.yaml"})
+            guard(self.state, self.state, LEGACY_BASE, patch_tag(LEGACY_BASE, NEXT), {VALUES_PATH, "chart.yaml"})
 
     def test_atomic_rollback_invalidates_old_approvals(self):
-        outgoing = patch_tag(BASE, NEXT)
+        outgoing = patch_tag(LEGACY_BASE, NEXT)
         blocks = BLOCK + [{"sha": NEXT, "digest": DIGEST, "reason": "Lab rollback"}]
         rollback = control(generation=2, frozen=True, blocks=blocks)
         paths = {VALUES_PATH, CONTROL_PATH}
-        self.assertEqual(guard(self.state, rollback, outgoing, BASE, paths, {V1}), "rollback")
+        self.assertEqual(guard(self.state, rollback, outgoing, LEGACY_BASE, paths, {V1}), "rollback")
         with self.assertRaises(PolicyError):
-            guard(self.state, rollback, outgoing, BASE, paths, set())
+            guard(self.state, rollback, outgoing, LEGACY_BASE, paths, set())
         with self.assertRaises(PolicyError):
-            guard(rollback, rollback, BASE, outgoing, {VALUES_PATH})
+            guard(rollback, rollback, LEGACY_BASE, outgoing, {VALUES_PATH})
         with self.assertRaises(PolicyError):
-            guard(rollback, self.state, BASE, BASE, {CONTROL_PATH})
+            guard(rollback, self.state, LEGACY_BASE, LEGACY_BASE, {CONTROL_PATH})
 
     def test_ambiguous_or_non_preserving_edit_fails(self):
-        for candidate in (BASE + "\nimage: {}\n", BASE.replace('  tag:', '  extra: 1\n  tag:')):
+        for candidate in (LEGACY_BASE + "\nimage: {}\n", LEGACY_BASE.replace("  tag:", "  extra: 1\n  tag:")):
             with self.subTest(candidate=candidate), self.assertRaises(PolicyError):
                 self.preview(candidate)
-        edited = patch_tag(BASE, NEXT).replace("replicaCount: 2", "replicaCount: 3")
+        edited = patch_tag(LEGACY_BASE, NEXT).replace("replicaCount: 2", "replicaCount: 3")
         with self.assertRaises(PolicyError):
-            guard(self.state, self.state, BASE, edited, {VALUES_PATH},
+            guard(self.state, self.state, LEGACY_BASE, edited, {VALUES_PATH},
                   head_ref=self.state.request.branch)
 
     def test_missing_authentication_and_redacted_timeout(self):
@@ -167,9 +185,9 @@ class PromotionTests(unittest.TestCase):
             validate_rendered([], NEXT)
 
     def test_stale_branch_cannot_reuse_new_generation_for_same_image(self):
-        new = control(request(generation=2), 2)
+        new = control(request(generation=2, expected_tag=PINNED_IMAGE.tag), 2)
         with self.assertRaisesRegex(PolicyError, "generation"):
-            guard(new, new, BASE, patch_tag(BASE, NEXT), {VALUES_PATH},
+            guard(new, new, PINNED_BASE, PINNED_CANDIDATE, {VALUES_PATH},
                   head_ref=self.state.request.branch)
 
     def test_repromotion_can_be_rolled_back_again(self):
@@ -177,7 +195,7 @@ class PromotionTests(unittest.TestCase):
         admitted = control(candidate, 1)
         updated_blocks = [BLOCK[0] | {"digest": DIGEST}]
         frozen = control(generation=2, frozen=True, blocks=updated_blocks)
-        self.assertEqual(guard(admitted, frozen, patch_tag(BASE, REVERTED_SHA), BASE,
+        self.assertEqual(guard(admitted, frozen, patch_tag(LEGACY_BASE, REVERTED_SHA), LEGACY_BASE,
                                {VALUES_PATH, CONTROL_PATH}, {V1}), "rollback")
 
     def test_prior_closed_pr_requires_reviewed_repromotion(self):
@@ -197,7 +215,7 @@ class PromotionTests(unittest.TestCase):
         inactive = active | {"generation": 0, "frozen": True, "request": None}
         with patch("scripts.check_promotion.git", side_effect=[
             f"{merge} {BASE_SHA} {head}", f"{VALUES_PATH}\0{CONTROL_PATH}\0",
-            BASE, patch_tag(BASE, NEXT), json.dumps(inactive), json.dumps(active),
+            LEGACY_BASE, patch_tag(LEGACY_BASE, NEXT), json.dumps(inactive), json.dumps(active),
         ]):
             with self.assertRaisesRegex(PolicyError, "Rollback"):
                 check_merge(Path("."), BASE_SHA, merge, head, self.state.request.branch, CONFIG_REPOSITORY)
@@ -210,7 +228,7 @@ class PromotionTests(unittest.TestCase):
                  "blocked_images": BLOCK}
         with tempfile.TemporaryDirectory() as folder:
             fixture = Path(folder) / "snapshot.json"
-            fixture.write_text(json.dumps({"control": state, "values": BASE, "evidence": self.proof}))
+            fixture.write_text(json.dumps({"control": state, "values": LEGACY_BASE, "evidence": self.proof}))
             output = subprocess.check_output([
                 sys.executable, "-B", "-m", "scripts.promote_image", "--mode", "dry-run",
                 "--request", "workload-api-g1", "--snapshot", str(fixture),
@@ -218,7 +236,7 @@ class PromotionTests(unittest.TestCase):
         preview = json.loads(output)
         self.assertEqual(preview["action"], "propose")
         self.assertEqual(preview["branch"], self.state.request.branch)
-        self.assertEqual(preview["values"], patch_tag(BASE, NEXT))
+        self.assertEqual(preview["values"], patch_tag(LEGACY_BASE, NEXT))
         print(f"Dry-run fixture: {preview['action']} {preview['branch']}")
 
     def test_receipt_archive_digest_and_run_scope(self):
@@ -246,7 +264,7 @@ class PromotionTests(unittest.TestCase):
                  "blocked_images": BLOCK}
         reader = Mock()
         reader.get.side_effect = [[], branch, commit]
-        reader.file.side_effect = [BASE, json.dumps(state), patch_tag(BASE, NEXT)]
+        reader.file.side_effect = [LEGACY_BASE, json.dumps(state), patch_tag(LEGACY_BASE, NEXT)]
         self.assertEqual(inspect_remote(reader, BASE_SHA, self.state.request, "fixture[bot]"), "branch")
         reader.get.side_effect = [[], branch, commit | {"author": {"login": "other"}}]
         self.assertEqual(inspect_remote(reader, BASE_SHA, self.state.request, "fixture[bot]"), "foreign")

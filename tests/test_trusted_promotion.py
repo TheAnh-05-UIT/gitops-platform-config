@@ -7,22 +7,27 @@ from unittest.mock import Mock, patch
 
 from scripts.check_promotion import WORKLOAD_APPLICATION, approval_marker, fetch_candidate, render_promotion, verify_pull
 from scripts.promote_image import registry_digest
-from scripts.promotion_policy import CONFIG_REPOSITORY, CONTROL_PATH, VALUES_PATH, PolicyError, patch_tag
-from test_promotion import BASE, BASE_SHA, BLOCK, DIGEST, NEXT, REVERTED_SHA, SOURCE, evidence, request
+from scripts.promotion_policy import CONFIG_REPOSITORY, CONTROL_PATH, VALUES_PATH, PolicyError
+from test_promotion import (
+    BASE_SHA, BLOCK, DIGEST, NEXT, PINNED_BASE, PINNED_CANDIDATE, PINNED_IMAGE,
+    REVERTED_SHA, SOURCE, evidence, request,
+)
 
 HEAD, MERGE = "d" * 40, "e" * 40
 BOT, REVIEWER = 11, 12
 NOW = datetime(2026, 11, 26, tzinfo=timezone.utc)
+RENDERED_IMAGE = f"ghcr.io/{SOURCE}@{DIGEST}"
+IMAGE_ID = "sha256:" + "7" * 64
 
 
 class TrustedPromotionTests(unittest.TestCase):
     def setUp(self):
-        self.intent = request()
+        self.intent = request(expected_tag=PINNED_IMAGE.tag)
         self.proof = evidence(self.intent)
         self.proof["receipt"].update(
             published_at="2026-11-25T12:02:00+00:00",
             media_type="application/vnd.oci.image.manifest.v1+json",
-            archive_sha256="a" * 64, image_id=DIGEST, scanner_version="v0.76.2",
+            archive_sha256="a" * 64, image_id=IMAGE_ID, scanner_version="v0.76.2",
         )
         self.proof["run"].update(status="completed", run_started_at="2026-11-25T12:00:00Z",
                                  updated_at="2026-11-25T12:04:00Z")
@@ -33,7 +38,7 @@ class TrustedPromotionTests(unittest.TestCase):
             "head": {"sha": HEAD, "ref": f"promotion/workload-api/g1-{NEXT}",
                      "repo": {"full_name": CONFIG_REPOSITORY}},
         }
-        self.proposed = patch_tag(BASE, NEXT)
+        self.proposed = PINNED_CANDIDATE
         self.base_control = {"generation": 1, "frozen": False, "request": self.intent,
                              "blocked_images": BLOCK}
         self.head_control = self.base_control
@@ -50,7 +55,7 @@ class TrustedPromotionTests(unittest.TestCase):
                      )]
         self.review = {
             "state": "APPROVED", "commit_id": HEAD, "user": {"id": REVIEWER, "type": "User"},
-            "body": approval_marker(10, BASE_SHA, HEAD, MERGE, self.intent, f"ghcr.io/{SOURCE}:{NEXT}"),
+            "body": approval_marker(10, BASE_SHA, HEAD, MERGE, self.intent, RENDERED_IMAGE),
         }
 
     def verify(self, reviews=None):
@@ -81,36 +86,45 @@ class TrustedPromotionTests(unittest.TestCase):
         objects = {
             ("rev-list", "--parents", "-n", "1", MERGE): self.parents,
             ("diff", "--no-renames", "--name-only", "-z", BASE_SHA, MERGE): self.paths,
-            ("show", f"{BASE_SHA}:{VALUES_PATH}"): BASE,
+            ("show", f"{BASE_SHA}:{VALUES_PATH}"): PINNED_BASE,
             ("show", f"{MERGE}:{VALUES_PATH}"): self.proposed,
             ("show", f"{BASE_SHA}:{CONTROL_PATH}"): json.dumps(self.base_control),
             ("show", f"{MERGE}:{CONTROL_PATH}"): json.dumps(self.head_control),
         }
         with (
             patch("scripts.check_promotion.git", side_effect=lambda _, *args: objects[args]),
-            patch("scripts.check_promotion.render_promotion", return_value=f"ghcr.io/{SOURCE}:{NEXT}"),
+            patch("scripts.check_promotion.render_promotion", return_value=RENDERED_IMAGE) as render,
             patch("scripts.check_promotion.registry_digest", return_value=self.proof["observed_digest"]),
         ):
-            return verify_pull(Path("."), config, source, 10, BASE_SHA, {REVIEWER}, BOT, now=NOW)
+            result = verify_pull(Path("."), config, source, 10, BASE_SHA, {REVIEWER}, BOT, now=NOW)
+        render.assert_called_once_with(Path("."), MERGE, NEXT)
+        source.receipt.assert_called_once()
+        return result
 
     def test_verified_candidate(self):
         self.assertEqual(self.verify(), ("promotion", MERGE))
 
     def test_approval_for_other_head_base_or_merge_is_rejected(self):
         other = "f" * 40
-        for base, head, merge in ((other, HEAD, MERGE), (BASE_SHA, other, MERGE), (BASE_SHA, HEAD, other)):
-            with self.subTest(base=base, head=head, merge=merge), self.assertRaises(PolicyError):
+        for base, head, merge, image in (
+            (other, HEAD, MERGE, RENDERED_IMAGE),
+            (BASE_SHA, other, MERGE, RENDERED_IMAGE),
+            (BASE_SHA, HEAD, other, RENDERED_IMAGE),
+            (BASE_SHA, HEAD, MERGE, f"ghcr.io/{SOURCE}:{NEXT}"),
+        ):
+            with self.subTest(base=base, head=head, merge=merge, image=image), \
+                 self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate"):
                 self.verify([self.review | {"body": approval_marker(
-                    10, base, head, merge, self.intent, f"ghcr.io/{SOURCE}:{NEXT}",
+                    10, base, head, merge, self.intent, image,
                 )}])
 
     def test_unresolved_or_modified_candidate_is_rejected(self):
         self.pull["mergeable"] = None
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "mergeable candidate"):
             self.verify()
         self.pull["mergeable"] = True
         self.parents = f"{MERGE} {BASE_SHA} {'f' * 40}"
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "does not match the trusted base"):
             self.verify()
 
     def test_fetched_ref_must_match_the_github_merge_object(self):
@@ -125,19 +139,19 @@ class TrustedPromotionTests(unittest.TestCase):
 
     def test_stale_base_or_wrong_review_head_is_rejected(self):
         review = self.review | {"commit_id": "f" * 40}
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate"):
             self.verify([review])
         self.pull["base"]["sha"] = "f" * 40
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "checked-out protected main"):
             self.verify()
 
     def test_receipt_cannot_be_replayed_or_used_for_another_digest(self):
         self.proof["receipt"]["published_at"] = "2026-10-01T00:00:00Z"
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "receipt is stale"):
             self.verify()
         self.proof["receipt"]["published_at"] = "2026-11-25T12:02:00Z"
         self.proof["observed_digest"] = "sha256:" + "f" * 64
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "registry digest mismatch"):
             self.verify()
 
     def test_missing_failed_or_skipped_job_is_rejected(self):
@@ -145,7 +159,7 @@ class TrustedPromotionTests(unittest.TestCase):
         for invalid in (jobs[:-1], jobs[:-1] + [jobs[-1] | {"conclusion": "failure"}],
                         [jobs[0], jobs[1] | {"conclusion": "skipped"}, jobs[2]]):
             self.jobs = invalid
-            with self.subTest(jobs=invalid), self.assertRaises(PolicyError):
+            with self.subTest(jobs=invalid), self.assertRaisesRegex(PolicyError, "job is missing"):
                 self.verify()
 
     def test_successful_job_cannot_hide_missing_or_skipped_scan_evidence(self):
@@ -167,18 +181,18 @@ class TrustedPromotionTests(unittest.TestCase):
 
     def test_historical_v2_and_same_pr_approval_are_rejected(self):
         self.base_control = self.base_control | {"request": request(REVERTED_SHA)}
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "Candidate is blocked"):
             self.verify()
         self.base_control = self.base_control | {"request": None, "frozen": True, "generation": 0}
         self.paths = f"{CONTROL_PATH}\0{VALUES_PATH}"
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "Rollback"):
             self.verify()
 
     def test_pr_author_or_dismissed_review_does_not_authorize(self):
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate"):
             self.verify([self.review | {"user": {"id": BOT, "type": "Bot"}}])
-        with self.assertRaises(PolicyError):
-            self.verify([self.review, self.review | {"state": "DISMISSED"}])
+        with self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate"):
+            self.verify([self.review | {"state": "DISMISSED"}])
 
     def test_promotion_guard_workflow_checks_out_only_trusted_base(self):
         import yaml
@@ -194,17 +208,17 @@ class TrustedPromotionTests(unittest.TestCase):
 
     def test_registry_verifies_raw_manifest_and_scanned_config_id(self):
         media_type = self.proof["receipt"]["media_type"]
-        body = json.dumps({"mediaType": media_type, "config": {"digest": DIGEST}}).encode()
+        body = json.dumps({"mediaType": media_type, "config": {"digest": IMAGE_ID}}).encode()
         identity = Mock(sha=NEXT, digest="sha256:" + hashlib.sha256(body).hexdigest())
         result = Mock(stdout=body)
         with patch("scripts.promote_image.subprocess.run", return_value=result) as runner:
-            self.assertEqual(registry_digest(identity, media_type=media_type, image_id=DIGEST), identity.digest)
+            self.assertEqual(registry_digest(identity, media_type=media_type, image_id=IMAGE_ID), identity.digest)
             self.assertEqual(runner.call_count, 2)
             with self.assertRaisesRegex(PolicyError, "scanned image ID"):
                 registry_digest(identity, media_type=media_type, image_id="sha256:" + "f" * 64)
             result.stdout = body + b" "
             with self.assertRaisesRegex(PolicyError, "manifest bytes"):
-                registry_digest(identity, media_type=media_type, image_id=DIGEST)
+                registry_digest(identity, media_type=media_type, image_id=IMAGE_ID)
 
     def test_render_binds_git_values_and_rejects_extra_workloads(self):
         root = Path(".")
@@ -225,7 +239,7 @@ class TrustedPromotionTests(unittest.TestCase):
             self.fail(f"Unexpected Git operation {operation}")
 
         with patch("scripts.check_promotion.git", side_effect=blob):
-            self.assertEqual(render_promotion(root, MERGE, NEXT), f"ghcr.io/{SOURCE}:{NEXT}")
+            self.assertEqual(render_promotion(root, MERGE, NEXT), RENDERED_IMAGE)
             with self.assertRaisesRegex(PolicyError, "different image"):
                 render_promotion(root, MERGE, "f" * 40)
             manifest = ("kind: Deployment\nmetadata: {name: workload-api}\n---\n"

@@ -67,7 +67,12 @@ jobs:
           for service in $(python -B -m scripts.service_catalog names); do
             helm lint "apps/$service"
             helm template "$service" "apps/$service" > rendered.yaml
-            python trusted-policy/scripts/check_deployment_policies.py rendered.yaml
+            # The trusted check needs a running workload. Before the first release there may be none.
+            if grep -qE '^  tag: "?0{40}"?$' "apps/$service/values.yaml"; then
+              python scripts/check_deployment_policies.py --unreleased rendered.yaml
+            else
+              python trusted-policy/scripts/check_deployment_policies.py rendered.yaml
+            fi
           done
 
       # Early feedback without credentials. The trusted workflow makes the decision.

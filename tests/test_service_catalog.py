@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -116,6 +117,33 @@ class CandidateTests(unittest.TestCase):
         self.append("apps/workload-api/README.md", "\nText\n")
         self.candidate()
         self.assertFalse(touches_deployment_surface(self.root, self.base, self.merge))
+
+    def change_values(self, **changes):
+        path = self.root / "apps/workload-api/values.yaml"
+        path.write_text(yaml.safe_dump(yaml.safe_load((ROOT / "apps/workload-api/values.yaml").read_text()) | changes))
+        self.candidate()
+        return touches_deployment_surface(self.root, self.base, self.merge)
+
+    def test_only_placement_values_need_no_approval(self):
+        selector = {"idp.example.com/region": "ap-south-1"}
+        self.assertFalse(self.change_values(replicaCount=3, nodeSelector=selector))
+        for change in ({"migration": {"command": ["python", "-c", "print(1)"]}}, {"canary": SharedChartTests.CANARY},
+                       {"networkPolicy": {"enabled": False, "allowedIngress": []}}, {"replicaCount": "3"},
+                       {"postgres": {"enabled": True, "storage": "1Gi"}}, {"nodeSelector": selector | {"other": "x"}}):
+            with self.subTest(change=change):
+                self.assertTrue(self.change_values(**change))
+
+    def test_guard_accepts_a_canary(self):
+        self.change_values(canary=SharedChartTests.CANARY)
+        verify_workload_surface(self.root, self.merge)
+
+    def test_policy_check_accepts_a_service_without_a_workload_only_before_its_release(self):
+        manifest = self.root / "rendered.yaml"
+        manifest.write_text("kind: Service
+")
+        command = [sys.executable, str(ROOT / "scripts/check_deployment_policies.py"), str(manifest)]
+        self.assertEqual(subprocess.run(command, capture_output=True).returncode, 1)
+        self.assertEqual(subprocess.run([*command, "--unreleased"], capture_output=True).returncode, 0)
 
     def test_receipts_need_a_release(self):
         for path in ("promotion/receipts/unknown/x.json", "promotion/receipts/workload-api"):

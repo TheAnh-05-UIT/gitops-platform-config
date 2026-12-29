@@ -148,9 +148,25 @@ def is_documentation(path):
     return path.endswith(".md") and "templates" not in path.lower().split("/")
 
 
+def without_placement(text):
+    """Drop the image, which guard() checks, and the two fields that the portal may propose."""
+    values = load_yaml(text)
+    require(isinstance(values, dict), "Invalid workload values")
+    selector = values.get("nodeSelector")
+    if type(values.get("replicaCount")) is int:
+        del values["replicaCount"]
+    if isinstance(selector, dict) and selector.keys() == {"idp.example.com/region"}:
+        del values["nodeSelector"]
+    return {key: value for key, value in values.items() if key != "image"}
+
+
 def touches_deployment_surface(repository, base, merge):
     values = {service.values_path for service in CATALOG.values()}
     paths = git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0")
+    # Values also select commands, a database and network rules, so only placement is exempt.
+    for path in values & set(paths):
+        if without_placement(git(repository, "show", f"{base}:{path}")) != without_placement(git(repository, "show", f"{merge}:{path}")):
+            return True
     return any(path not in values and path.startswith(("apps/", "catalog/", "argocd/", "scripts/", ".github/workflows/", "promotion/"))
                and not is_documentation(path) for path in paths)
 

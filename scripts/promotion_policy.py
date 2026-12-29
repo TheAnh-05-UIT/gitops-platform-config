@@ -314,7 +314,7 @@ def validate_rendered(rendered: list[dict[str, Any]], image: str | ImageIdentity
     images = [
         container.get("image")
         for document in rendered
-        if document.get("kind") == "Deployment" and document.get("metadata", {}).get("name") == service.name
+        if document.get("kind") in ("Deployment", "Rollout") and document.get("metadata", {}).get("name") == service.name
         for container in document["spec"]["template"]["spec"]["containers"]
         if container.get("name") == service.name
     ]

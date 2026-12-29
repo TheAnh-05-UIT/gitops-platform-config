@@ -75,6 +75,7 @@ def check_deployment(deployment):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--unreleased", action="store_true", help="Accept a service that has no image yet")
     args = parser.parse_args()
 
     with args.manifest.open(encoding="utf-8") as file:
@@ -83,6 +84,10 @@ def main():
             for document in yaml.safe_load_all(file)
             if isinstance(document, dict) and document.get("kind") in WORKLOAD_KINDS
         ]
+
+    if not deployments and args.unreleased:
+        print("The service has no image yet.")
+        return 0
 
     if not deployments:
         print("No Deployment found in the rendered manifest.")

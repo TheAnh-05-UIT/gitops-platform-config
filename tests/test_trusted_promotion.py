@@ -5,32 +5,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from scripts.check_promotion import WORKLOAD_APPLICATION, approval_marker, fetch_candidate, render_promotion, verify_pull
+from scripts.check_promotion import approval_marker, fetch_candidate, render_promotion, verify_pull
 from scripts.promote_image import registry_digest
-from scripts.promotion_policy import CONFIG_REPOSITORY, CONTROL_PATH, VALUES_PATH, PolicyError
+from scripts.promotion_policy import CONFIG_REPOSITORY, CONTROL_PATH, VALUES_PATH, WORKLOAD_API, PolicyError, receipt_text
 from test_promotion import (
-    BASE_SHA, BLOCK, DIGEST, NEXT, PINNED_BASE, PINNED_CANDIDATE, PINNED_IMAGE,
-    REVERTED_SHA, SOURCE, evidence, request,
+    BASE_SHA, BLOCK, DIGEST, IMAGE_ID, NEXT, PINNED_BASE, PINNED_CANDIDATE, PINNED_IMAGE, RECEIPT_PATH,
+    REVERTED_SHA, SOURCE, receipt_for, request, run_for,
 )
 
 HEAD, MERGE = "d" * 40, "e" * 40
 BOT, REVIEWER = 11, 12
 NOW = datetime(2026, 11, 26, tzinfo=timezone.utc)
 RENDERED_IMAGE = f"ghcr.io/{SOURCE}@{DIGEST}"
-IMAGE_ID = "sha256:" + "7" * 64
 
 
 class TrustedPromotionTests(unittest.TestCase):
     def setUp(self):
         self.intent = request(expected_tag=PINNED_IMAGE.tag)
-        self.proof = evidence(self.intent)
-        self.proof["receipt"].update(
-            published_at="2026-11-25T12:02:00+00:00",
-            media_type="application/vnd.oci.image.manifest.v1+json",
-            archive_sha256="a" * 64, image_id=IMAGE_ID, scanner_version="v0.76.2",
-        )
-        self.proof["run"].update(status="completed", run_started_at="2026-11-25T12:00:00Z",
-                                 updated_at="2026-11-25T12:04:00Z")
+        self.receipt = receipt_for(self.intent)
+        self.stored = self.receipt
+        self.proof = {"source_tip": NEXT, "receipt": self.receipt, "run": run_for(self.intent)}
+        self.registry_error = None
+        self.ancestor = NEXT
         self.pull = {
             "number": 10, "state": "open", "draft": False, "mergeable": True,
             "merge_commit_sha": MERGE, "user": {"id": BOT, "type": "Bot"},
@@ -39,11 +35,10 @@ class TrustedPromotionTests(unittest.TestCase):
                      "repo": {"full_name": CONFIG_REPOSITORY}},
         }
         self.proposed = PINNED_CANDIDATE
-        self.base_control = {"generation": 1, "frozen": False, "request": self.intent,
-                             "blocked_images": BLOCK}
-        self.head_control = self.base_control
+        self.base_control = {"generation": 0, "frozen": False, "request": None, "blocked_images": BLOCK}
+        self.head_control = self.base_control | {"generation": 1, "request": self.intent}
         self.parents = f"{MERGE} {BASE_SHA} {HEAD}"
-        self.paths = VALUES_PATH
+        self.changes = {VALUES_PATH: "M", CONTROL_PATH: "M", RECEIPT_PATH: "A"}
         self.jobs = [{"name": name, "conclusion": "success",
                       "steps": [{"name": step, "conclusion": "success"} for step in names]}
                      for name, names in (
@@ -83,6 +78,7 @@ class TrustedPromotionTests(unittest.TestCase):
         source.receipt.return_value = self.proof["receipt"]
         source.get.side_effect = lambda repo, path: {
             "branches/main": {"protected": True, "commit": {"sha": self.proof["source_tip"]}},
+            f"compare/{NEXT}...{self.proof['source_tip']}": {"merge_base_commit": {"sha": self.ancestor}},
             "actions/runs/42": self.proof["run"],
             "actions/runs/42/attempts/1": self.proof["run"],
             "actions/runs/42/attempts/1/jobs?per_page=100": {
@@ -91,7 +87,11 @@ class TrustedPromotionTests(unittest.TestCase):
         }[path]
         objects = {
             ("rev-list", "--parents", "-n", "1", MERGE): self.parents,
-            ("diff", "--no-renames", "--name-only", "-z", BASE_SHA, MERGE): self.paths,
+            ("diff", "--no-renames", "--name-status", "-z", BASE_SHA, MERGE):
+                "".join(f"{kind}\0{path}\0" for path, kind in self.changes.items()),
+            ("ls-tree", "--name-only", MERGE, "--", RECEIPT_PATH): RECEIPT_PATH if self.stored else "",
+            ("show", f"{MERGE}:{RECEIPT_PATH}"): self.stored and receipt_text(self.stored),
+            ("show", f"{BASE_SHA}:{RECEIPT_PATH}"): self.stored and receipt_text(self.stored),
             ("show", f"{BASE_SHA}:{VALUES_PATH}"): PINNED_BASE,
             ("show", f"{MERGE}:{VALUES_PATH}"): self.proposed,
             ("show", f"{BASE_SHA}:{CONTROL_PATH}"): json.dumps(self.base_control),
@@ -100,23 +100,24 @@ class TrustedPromotionTests(unittest.TestCase):
         with (
             patch("scripts.check_promotion.git", side_effect=lambda _, *args: objects[args]),
             patch("scripts.check_promotion.render_promotion", return_value=RENDERED_IMAGE) as render,
-            patch("scripts.check_promotion.registry_digest", return_value=self.proof["observed_digest"]),
+            patch("scripts.check_promotion.registry_digest", side_effect=self.registry_error) as registry,
         ):
             result = verify_pull(Path("."), config, source, 10, BASE_SHA, {REVIEWER}, BOT,
                                  now=NOW, fetch=fetch, **expected)
-        render.assert_called_once_with(Path("."), MERGE, NEXT)
-        source.receipt.assert_called_once()
+        render.assert_called_once_with(Path("."), MERGE, NEXT, WORKLOAD_API)
+        registry.assert_called_once()
+        self.assertEqual(source.receipt.call_count, 1 if self.intent["mode"] == "promote" else 0)
         self.assertEqual([call.args for call in config.get.call_args_list if call.kwargs.get("with_links")],
                          [(CONFIG_REPOSITORY, "pulls/10/reviews?per_page=100&page=1")] * 2)
         return result
 
     def test_verified_candidate(self):
-        self.assertEqual(self.verify(), ("promotion", MERGE))
+        self.assertEqual(self.verify(), ("release", MERGE))
 
     def test_fresh_refresh_observes_approval_after_initial_failure(self):
         with self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate required"):
             self.verify([])
-        self.assertEqual(self.verify(expected_merge=MERGE), ("promotion", MERGE))
+        self.assertEqual(self.verify(expected_merge=MERGE), ("release", MERGE))
 
     def test_approval_revoked_during_verification_is_rejected(self):
         for state in ("DISMISSED", "CHANGES_REQUESTED"):
@@ -157,8 +158,8 @@ class TrustedPromotionTests(unittest.TestCase):
             self.verify([self.review | {"user": {"id": 99, "type": "User"}}])
 
     def test_candidate_enclosing_workflow_change_is_rejected(self):
-        self.paths = f"{VALUES_PATH}\0.github/workflows/trusted-promotion.yml\0"
-        with self.assertRaisesRegex(PolicyError, "Promotion must change only the values file"):
+        self.changes[".github/workflows/trusted-promotion.yml"] = "M"
+        with self.assertRaisesRegex(PolicyError, "changes only the control, values"):
             self.verify()
 
     def test_approval_for_other_head_base_or_merge_is_rejected(self):
@@ -202,13 +203,53 @@ class TrustedPromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "checked-out protected main"):
             self.verify()
 
-    def test_receipt_cannot_be_replayed_or_used_for_another_digest(self):
-        self.proof["receipt"]["published_at"] = "2026-10-01T00:00:00Z"
+    def test_old_receipt_is_rejected(self):
+        self.receipt["published_at"] = "2026-10-01T00:00:00Z"
         with self.assertRaisesRegex(PolicyError, "receipt is stale"):
             self.verify()
-        self.proof["receipt"]["published_at"] = "2026-11-25T12:02:00Z"
-        self.proof["observed_digest"] = "sha256:" + "f" * 64
-        with self.assertRaisesRegex(PolicyError, "registry digest mismatch"):
+
+    def test_forged_receipt_is_compared_with_the_original(self):
+        for change in ({"archive_sha256": "b" * 64}, {"image_id": "sha256:" + "8" * 64},
+                       {"published_at": "2026-11-25T12:03:00+00:00"}):
+            self.stored = self.receipt | change
+            with self.subTest(change=change), self.assertRaisesRegex(PolicyError, "differs from the original"):
+                self.verify()
+
+    def test_registry_digest_mismatch_is_rejected(self):
+        self.registry_error = PolicyError("Registry manifest bytes, media type or scanned image ID do not match")
+        with self.assertRaisesRegex(PolicyError, "Registry manifest bytes"):
+            self.verify()
+
+    def test_release_of_an_outdated_source_is_rejected(self):
+        self.proof["source_tip"] = "9" * 40
+        with self.assertRaisesRegex(PolicyError, "no longer the tip"):
+            self.verify()
+
+    def repromotion(self):
+        blocks = BLOCK + [{"sha": NEXT, "digest": DIGEST, "reason": "Lab rollback"}]
+        self.intent = self.intent | {"mode": "repromote", "replaces_blocks": [NEXT]}
+        self.base_control = self.base_control | {"frozen": True, "blocked_images": blocks}
+        self.head_control = self.head_control | {"request": self.intent, "blocked_images": blocks}
+        del self.changes[RECEIPT_PATH]
+        self.review["body"] = approval_marker(10, BASE_SHA, HEAD, MERGE, self.intent, RENDERED_IMAGE)
+
+    def test_repromotion_uses_the_stored_receipt_after_the_artifact_expired(self):
+        self.repromotion()
+        self.receipt["published_at"] = "2026-01-01T00:00:00+00:00"
+        self.proof.update(source_tip="9" * 40, receipt=None)
+        self.assertEqual(self.verify(), ("release", MERGE))
+
+    def test_repromotion_still_checks_registry_ancestry_and_receipt(self):
+        self.repromotion()
+        self.registry_error = PolicyError("Registry manifest bytes changed")
+        with self.assertRaisesRegex(PolicyError, "Registry manifest bytes"):
+            self.verify()
+        self.registry_error = None
+        self.proof["source_tip"], self.ancestor = "9" * 40, "8" * 40
+        with self.assertRaisesRegex(PolicyError, "not part of workload main"):
+            self.verify()
+        self.stored = None
+        with self.assertRaisesRegex(PolicyError, "needs the stored receipt"):
             self.verify()
 
     def test_missing_failed_or_skipped_job_is_rejected(self):
@@ -236,14 +277,21 @@ class TrustedPromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "stale or incomplete"):
             self.verify()
 
-    def test_historical_v2_and_same_pr_approval_are_rejected(self):
-        self.base_control = self.base_control | {"request": request(REVERTED_SHA)}
+    def test_blocked_image_and_frozen_control_are_rejected(self):
+        accepted = self.head_control
+        self.head_control = accepted | {"request": request(REVERTED_SHA)}
         with self.assertRaisesRegex(PolicyError, "Candidate is blocked"):
             self.verify()
-        self.base_control = self.base_control | {"request": None, "frozen": True, "generation": 0}
-        self.paths = f"{CONTROL_PATH}\0{VALUES_PATH}"
-        with self.assertRaisesRegex(PolicyError, "Rollback"):
+        self.head_control = accepted
+        self.base_control = self.base_control | {"frozen": True}
+        with self.assertRaisesRegex(PolicyError, "frozen"):
             self.verify()
+
+    def test_only_the_configured_bot_can_open_a_release(self):
+        for user in ({"id": BOT + 1, "type": "Bot"}, {"id": BOT, "type": "User"}, None):
+            self.pull["user"] = user
+            with self.subTest(user=user), self.assertRaisesRegex(PolicyError, "configured bot"):
+                self.verify()
 
     def test_pr_author_or_dismissed_review_does_not_authorize(self):
         with self.assertRaisesRegex(PolicyError, "Independent approval of exact candidate"):
@@ -290,8 +338,8 @@ class TrustedPromotionTests(unittest.TestCase):
 
         def blob(_, operation, *args):
             if operation == "show":
-                self.assertEqual(args, (f"{MERGE}:{WORKLOAD_APPLICATION}",))
-                return (root / WORKLOAD_APPLICATION).read_text(encoding="utf-8")
+                self.assertEqual(args, (f"{MERGE}:{WORKLOAD_API.application_path}",))
+                return (root / WORKLOAD_API.application_path).read_text(encoding="utf-8")
             if operation == "ls-tree":
                 return "\0".join(f"100644 blob {sha}\t{row[0]}" for sha, row in rows.items())
             if operation == "cat-file":

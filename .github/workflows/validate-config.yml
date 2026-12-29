@@ -36,6 +36,7 @@ jobs:
       - name: Check out config repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Check out trusted config base
@@ -67,3 +68,16 @@ jobs:
 
       - name: Check deployment policies
         run: python trusted-policy/scripts/check_deployment_policies.py rendered.yaml
+
+      # Early feedback without credentials. The trusted workflow makes the decision.
+      - name: Check release structure
+        working-directory: trusted-policy
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: >-
+          python -B -m scripts.check_promotion --repository .. --base "$BASE" --merge "$GITHUB_SHA"
+          --head "$HEAD" --head-ref "$HEAD_REF" --head-repository "$HEAD_REPOSITORY"
+          --rendered ../rendered.yaml

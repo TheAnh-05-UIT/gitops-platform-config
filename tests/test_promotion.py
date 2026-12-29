@@ -1,9 +1,6 @@
 import io
 import hashlib
 import json
-import subprocess
-import sys
-import tempfile
 import unittest
 import urllib.error
 import zipfile
@@ -11,12 +8,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts.promotion_policy import (
-    CONFIG_REPOSITORY, CONTROL_PATH, IMAGE_REPOSITORY, REVERTED_SHA, VALUES_PATH, PolicyError,
-    guard, image_identity, patch_tag, read_state, validate_rendered,
+    CONFIG_REPOSITORY, CONTROL_PATH, IMAGE_REPOSITORY, REVERTED_SHA, VALUES_PATH, WORKLOAD_API, ImageIdentity,
+    PolicyError, guard, image_identity, patch_image, read_receipt, read_state, receipt_text, validate_rendered,
 )
 from scripts.check_promotion import check_merge
 from scripts.promote_image import (
-    ApiFailure, GitHubReader, check_rejection_history, inspect_remote, plan, verify_evidence,
+    ApiFailure, GitHubReader, check_rejection_history, verify_run,
 )
 
 
@@ -24,12 +21,9 @@ V1 = "97172600d3b87dded805e942d6e247190a0827e1"
 NEXT = "a" * 40
 DIGEST = "sha256:" + "b" * 64
 BASE_SHA = "c" * 40
+IMAGE_ID = "sha256:" + "7" * 64
 SOURCE = "theanh-05-uit/gitops-platform-workload-api"
 BLOCK = [{"sha": REVERTED_SHA, "digest": None, "reason": "Config PR #3"}]
-LEGACY_BASE = (
-    f'image:\n  repository: "{IMAGE_REPOSITORY}"\n  tag: "{V1}"\n'
-    'replicaCount: 2\nnodeSelector:\n  idp.example.com/region: ap-southeast-1\n'
-)
 PINNED_BASE = (Path(__file__).resolve().parents[1] / VALUES_PATH).read_bytes().decode()
 PINNED_IMAGE = image_identity(PINNED_BASE)
 PINNED_CANDIDATE = PINNED_BASE.replace(f'tag: "{PINNED_IMAGE.tag}"', f'tag: "{NEXT}"').replace(
@@ -53,124 +47,162 @@ def control(candidate=None, generation=0, frozen=False, blocks=BLOCK):
     })
 
 
-def evidence(candidate):
+def receipt_for(candidate, **overrides):
     return {
-        "source_tip": candidate["sha"],
-        "ancestor": False,
-        "observed_digest": DIGEST,
-        "receipt": {
-            "version": 1, "repository": SOURCE, "workflow": ".github/workflows/ci.yml",
-            "sha": candidate["sha"], "run_id": 42, "run_attempt": 1,
-            "image": f"{IMAGE_REPOSITORY}:{candidate['sha']}", "digest": DIGEST,
-        },
-        "run": {
-            "id": 42, "run_attempt": 1, "path": ".github/workflows/ci.yml",
-            "head_sha": candidate["sha"], "head_branch": "main",
-            "event": "push", "conclusion": "success",
-            "head_repository": {"full_name": SOURCE},
-        },
+        "version": 1, "repository": SOURCE, "workflow": ".github/workflows/ci.yml",
+        "sha": candidate["sha"], "run_id": 42, "run_attempt": 1,
+        "image": f"{IMAGE_REPOSITORY}:{candidate['sha']}", "digest": candidate["digest"],
+        "published_at": "2026-11-25T12:02:00+00:00",
+        "media_type": "application/vnd.oci.image.manifest.v1+json",
+        "archive_sha256": "a" * 64, "image_id": IMAGE_ID, "scanner_version": "v0.76.2",
+    } | overrides
+
+
+def run_for(candidate):
+    return {
+        "id": 42, "run_attempt": 1, "path": ".github/workflows/ci.yml",
+        "head_sha": candidate["sha"], "head_branch": "main", "status": "completed",
+        "event": "push", "conclusion": "success", "head_repository": {"full_name": SOURCE},
+        "run_started_at": "2026-11-25T12:00:00Z", "updated_at": "2026-11-25T12:04:00Z",
     }
+
+
+RECEIPT_PATH = WORKLOAD_API.receipt_path(NEXT)
+RELEASE_PATHS = {CONTROL_PATH, VALUES_PATH, RECEIPT_PATH}
 
 
 class PromotionTests(unittest.TestCase):
     def setUp(self):
-        self.candidate = request()
+        self.candidate = request(expected_tag=PINNED_IMAGE.tag)
+        self.base = control()
         self.state = control(self.candidate, 1)
-        self.proof = evidence(self.candidate)
+        self.receipt = receipt_for(self.candidate)
 
-    def preview(self, values=LEGACY_BASE, **kwargs):
-        return plan(self.state, self.candidate["id"], values, self.proof, **kwargs)
+    def release(self, base=None, proposed=None, old=PINNED_BASE, new=PINNED_CANDIDATE, paths=RELEASE_PATHS, **kwargs):
+        state = proposed or self.state
+        kwargs = {"head_ref": state.request and state.request.branch, "receipt": self.receipt} | kwargs
+        return guard(base or self.base, state, old, new, paths, **kwargs)
 
-    def test_success_changes_only_the_tag_and_preserves_crlf(self):
-        values = LEGACY_BASE.replace("\n", "\r\n")
-        preview = self.preview(values)
-        self.assertEqual(preview.action, "propose")
-        self.assertEqual(preview.branch, f"promotion/workload-api/g1-{NEXT}")
-        self.assertEqual(preview.values, values.replace(V1, NEXT))
-        self.assertEqual(guard(self.state, self.state, values, preview.values, {VALUES_PATH},
-                               head_ref=preview.branch), "promotion")
+    def test_one_pull_request_carries_request_image_and_receipt(self):
+        self.assertEqual(self.release(), "release")
+        self.assertEqual(self.state.request.branch, f"promotion/workload-api/g1-{NEXT}")
+        old, new = (text.replace("\n", "\r\n") for text in (PINNED_BASE, PINNED_CANDIDATE))
+        self.assertEqual(self.release(old=old, new=new), "release")
 
-    def test_already_selected(self):
-        self.assertEqual(self.preview(patch_tag(LEGACY_BASE, NEXT)).action, "no-op")
+    def test_image_change_without_its_request_is_rejected(self):
+        for base, proposed in ((self.base, self.base), (self.state, self.state)):
+            with self.subTest(base=base.generation), self.assertRaisesRegex(PolicyError, "same pull request"):
+                self.release(base, proposed, paths={VALUES_PATH}, head_ref=self.state.request.branch)
 
-    def test_pinned_preview_proposes_exact_pair_and_then_becomes_noop(self):
-        candidate = request(expected_tag=PINNED_IMAGE.tag)
-        state = control(candidate, 1)
-        proof = evidence(candidate)
-        proposed = plan(state, candidate["id"], PINNED_BASE, proof)
-        self.assertEqual((proposed.action, proposed.values), ("propose", PINNED_CANDIDATE))
-        self.assertEqual(guard(state, state, PINNED_BASE, proposed.values, {VALUES_PATH},
-                               head_ref=proposed.branch), "promotion")
-        self.assertEqual(plan(state, candidate["id"], proposed.values, proof).action, "no-op")
+    def test_request_without_its_image_is_rejected(self):
+        with self.assertRaisesRegex(PolicyError, "must change the image"):
+            self.release(new=PINNED_BASE, paths={CONTROL_PATH})
 
-    def test_missing_invalid_and_mismatched_evidence(self):
+    def test_missing_or_mismatched_receipt_is_rejected(self):
+        with self.assertRaisesRegex(PolicyError, "needs the stored receipt"):
+            self.release(receipt=None)
+        for change in ({"sha": "d" * 40}, {"digest": "sha256:" + "e" * 64}, {"run_id": 43}, {"run_attempt": 2}):
+            with self.subTest(change=change), self.assertRaisesRegex(PolicyError, "does not match the release"):
+                self.release(receipt=self.receipt | change)
+
+    def test_stored_receipt_has_one_strict_form(self):
+        self.assertEqual(read_receipt(receipt_text(self.receipt)), self.receipt)
+        for text in ("{", "[]", json.dumps(self.receipt), receipt_text(self.receipt) + " "):
+            with self.subTest(text=text[:20]), self.assertRaises(PolicyError):
+                read_receipt(text)
         for change in (
-            {"receipt": None}, {"receipt": {}},
-            {"receipt": self.proof["receipt"] | {"sha": "d" * 40}},
-            {"observed_digest": "sha256:" + "e" * 64},
-            {"run": self.proof["run"] | {"conclusion": "failure"}},
-            {"run": self.proof["run"] | {"run_attempt": 2}},
-            {"source_tip": "e" * 40},
+            {"version": 2}, {"version": True}, {"repository": "other/repository"}, {"workflow": "other.yml"},
+            {"sha": "short"}, {"digest": "sha256:short"}, {"image": f"{IMAGE_REPOSITORY}:{'d' * 40}"},
+            {"run_id": 0}, {"run_attempt": "1"}, {"media_type": "application/vnd.oci.image.index.v1+json"},
+            {"archive_sha256": ""}, {"image_id": None}, {"scanner_version": "v0.1.0"}, {"extra": 1},
         ):
             with self.subTest(change=change), self.assertRaises(PolicyError):
-                verify_evidence(self.state.request, self.proof | change)
+                read_receipt(receipt_text(self.receipt | change))
 
-    def test_duplicate_and_partial_recovery(self):
-        for remote_state, expected in (
-            ("open", "reuse-pr"), ("branch", "recover-pr"), ("stale-open", "refresh-branch"),
+    def test_run_must_be_the_successful_publication(self):
+        candidate = self.state.request
+        verify_run(candidate, run_for(self.candidate))
+        for change in (
+            {"conclusion": "failure"}, {"run_attempt": 2}, {"event": "pull_request"}, {"head_branch": "topic"},
+            {"path": ".github/workflows/other.yml"}, {"head_sha": "d" * 40},
+            {"head_repository": {"full_name": "fork/repository"}}, {"head_repository": None},
         ):
-            with self.subTest(remote_state=remote_state):
-                self.assertEqual(self.preview(remote_state=remote_state).action, expected)
-        for remote_state in ("closed", "foreign"):
-            with self.subTest(remote_state=remote_state), self.assertRaises(PolicyError):
-                self.preview(remote_state=remote_state)
+            with self.subTest(change=change), self.assertRaises(PolicyError):
+                verify_run(candidate, run_for(self.candidate) | change)
 
-    def test_stale_generation_and_unexpected_config(self):
-        newer = control(request(generation=2), 2)
-        with self.assertRaises(PolicyError):
-            plan(newer, self.candidate["id"], LEGACY_BASE, self.proof)
-        with self.assertRaises(PolicyError):
-            self.preview(patch_tag(LEGACY_BASE, "d" * 40))
+    def test_generation_and_expected_image_must_be_current(self):
+        with self.assertRaisesRegex(PolicyError, "advance one generation"):
+            self.release(base=control(generation=1, frozen=True))
+        with self.assertRaisesRegex(PolicyError, "does not match the release request"):
+            self.release(proposed=control(request(), 1))
+        with self.assertRaisesRegex(PolicyError, "generation"):
+            self.release(head_ref=f"promotion/workload-api/g2-{NEXT}")
 
-    def test_reverted_sha_requires_explicit_repromotion(self):
-        rejected = request(REVERTED_SHA)
-        with self.assertRaises(PolicyError):
-            control(rejected, 1)
-        admitted = request(REVERTED_SHA, mode="repromote")
-        state = control(admitted, 1)
-        proof = evidence(admitted) | {"source_tip": NEXT, "ancestor": True}
-        self.assertEqual(plan(state, admitted["id"], LEGACY_BASE, proof).action, "propose")
-        with self.assertRaises(PolicyError):
-            control(admitted | {"replaces_blocks": []}, 1)
+    def test_release_cannot_touch_other_files_values_or_blocks(self):
+        for paths in (RELEASE_PATHS | {"apps/workload-api/Chart.yaml"}, RELEASE_PATHS - {RECEIPT_PATH},
+                      RELEASE_PATHS | {".github/workflows/trusted-promotion.yml"}):
+            with self.subTest(paths=paths), self.assertRaisesRegex(PolicyError, "changes only the control"):
+                self.release(paths=paths)
+        with self.assertRaisesRegex(PolicyError, "unrelated values"):
+            self.release(new=PINNED_CANDIDATE.replace("replicaCount: 2", "replicaCount: 3"))
+        extra = BLOCK + [{"sha": "d" * 40, "digest": None, "reason": "Unrelated"}]
+        with self.assertRaisesRegex(PolicyError, "block list"):
+            self.release(proposed=control(self.candidate, 1, blocks=extra))
 
-    def test_approval_cannot_be_created_in_its_own_image_pr(self):
-        with self.assertRaises(PolicyError):
-            guard(control(), self.state, LEGACY_BASE, patch_tag(LEGACY_BASE, NEXT), {VALUES_PATH, CONTROL_PATH})
-        self.assertEqual(guard(control(), self.state, LEGACY_BASE, LEGACY_BASE, {CONTROL_PATH}), "admission")
-        with self.assertRaises(PolicyError):
-            guard(self.state, self.state, LEGACY_BASE, patch_tag(LEGACY_BASE, NEXT), {VALUES_PATH, "chart.yaml"})
+    def test_frozen_control_stops_a_release_but_not_a_reviewed_repromotion(self):
+        frozen = control(frozen=True)
+        with self.assertRaisesRegex(PolicyError, "frozen"):
+            self.release(base=frozen)
+        candidate = request(REVERTED_SHA, mode="repromote", expected_tag=PINNED_IMAGE.tag)
+        values = patch_image(PINNED_BASE, ImageIdentity(REVERTED_SHA, DIGEST))
+        stored = receipt_for(candidate)
+        paths = {CONTROL_PATH, VALUES_PATH}
+        self.assertEqual(self.release(frozen, control(candidate, 1), new=values, paths=paths, receipt=stored), "release")
+        with self.assertRaisesRegex(PolicyError, "changes only the control"):
+            self.release(frozen, control(candidate, 1), new=values, receipt=stored,
+                         paths=paths | {WORKLOAD_API.receipt_path(REVERTED_SHA)})
 
-    def test_atomic_rollback_invalidates_old_approvals(self):
-        outgoing = patch_tag(LEGACY_BASE, NEXT)
+    def test_blocked_image_requires_explicit_repromotion(self):
+        with self.assertRaises(PolicyError):
+            control(request(REVERTED_SHA), 1)
+        with self.assertRaises(PolicyError):
+            control(request(REVERTED_SHA, mode="repromote") | {"replaces_blocks": []}, 1)
+
+    def test_control_only_changes_can_freeze_unfreeze_and_block(self):
+        frozen = control(generation=2, frozen=True)
+        self.assertEqual(guard(self.state, frozen, PINNED_BASE, PINNED_BASE, {CONTROL_PATH}), "control")
+        self.assertEqual(guard(frozen, control(generation=3), PINNED_BASE, PINNED_BASE, {CONTROL_PATH}), "control")
+        with self.assertRaisesRegex(PolicyError, "only the control file"):
+            guard(self.state, frozen, PINNED_BASE, PINNED_BASE, {CONTROL_PATH, RECEIPT_PATH})
+        with self.assertRaisesRegex(PolicyError, "only by a release"):
+            guard(self.state, self.state, PINNED_BASE, PINNED_BASE, {RECEIPT_PATH})
+
+    def test_blocks_cannot_be_removed(self):
+        base = control(blocks=BLOCK + [{"sha": "d" * 40, "digest": None, "reason": "Known bad"}])
+        with self.assertRaisesRegex(PolicyError, "cannot be removed"):
+            guard(base, control(generation=1, frozen=True), PINNED_BASE, PINNED_BASE, {CONTROL_PATH})
+
+    def test_rollback_freezes_and_blocks_the_withdrawn_image(self):
         blocks = BLOCK + [{"sha": NEXT, "digest": DIGEST, "reason": "Lab rollback"}]
         rollback = control(generation=2, frozen=True, blocks=blocks)
         paths = {VALUES_PATH, CONTROL_PATH}
-        self.assertEqual(guard(self.state, rollback, outgoing, LEGACY_BASE, paths, {V1}), "rollback")
-        with self.assertRaises(PolicyError):
-            guard(self.state, rollback, outgoing, LEGACY_BASE, paths, set())
-        with self.assertRaises(PolicyError):
-            guard(rollback, rollback, LEGACY_BASE, outgoing, {VALUES_PATH})
-        with self.assertRaises(PolicyError):
-            guard(rollback, self.state, LEGACY_BASE, LEGACY_BASE, {CONTROL_PATH})
+        self.assertEqual(guard(self.state, rollback, PINNED_CANDIDATE, PINNED_BASE, paths, {PINNED_IMAGE}), "rollback")
+        with self.assertRaisesRegex(PolicyError, "trusted config history"):
+            guard(self.state, rollback, PINNED_CANDIDATE, PINNED_BASE, paths, set())
+        with self.assertRaisesRegex(PolicyError, "must block the withdrawn"):
+            guard(self.state, control(generation=2, frozen=True), PINNED_CANDIDATE, PINNED_BASE, paths, {PINNED_IMAGE})
+        with self.assertRaisesRegex(PolicyError, "stored receipt"):
+            guard(self.state, rollback, PINNED_CANDIDATE, PINNED_BASE, paths, {PINNED_IMAGE},
+                  receipt=self.receipt)
+        with self.assertRaisesRegex(PolicyError, "same pull request"):
+            guard(rollback, rollback, PINNED_BASE, PINNED_CANDIDATE, {VALUES_PATH})
+        with self.assertRaisesRegex(PolicyError, "advance one generation"):
+            guard(rollback, self.state, PINNED_BASE, PINNED_BASE, {CONTROL_PATH})
 
-    def test_ambiguous_or_non_preserving_edit_fails(self):
-        for candidate in (LEGACY_BASE + "\nimage: {}\n", LEGACY_BASE.replace("  tag:", "  extra: 1\n  tag:")):
-            with self.subTest(candidate=candidate), self.assertRaises(PolicyError):
-                self.preview(candidate)
-        edited = patch_tag(LEGACY_BASE, NEXT).replace("replicaCount: 2", "replicaCount: 3")
-        with self.assertRaises(PolicyError):
-            guard(self.state, self.state, LEGACY_BASE, edited, {VALUES_PATH},
-                  head_ref=self.state.request.branch)
+    def test_ambiguous_image_edit_fails(self):
+        for values in (PINNED_BASE + "\nimage: {}\n", PINNED_BASE.replace("  tag:", "  extra: 1\n  tag:")):
+            with self.subTest(values=values[-30:]), self.assertRaises(PolicyError):
+                self.release(new=values)
 
     def test_missing_authentication_and_redacted_timeout(self):
         with self.assertRaises(ApiFailure):
@@ -184,19 +216,14 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "Rendered workload image"):
             validate_rendered([], NEXT)
 
-    def test_stale_branch_cannot_reuse_new_generation_for_same_image(self):
-        new = control(request(generation=2, expected_tag=PINNED_IMAGE.tag), 2)
-        with self.assertRaisesRegex(PolicyError, "generation"):
-            guard(new, new, PINNED_BASE, PINNED_CANDIDATE, {VALUES_PATH},
-                  head_ref=self.state.request.branch)
-
     def test_repromotion_can_be_rolled_back_again(self):
         candidate = request(REVERTED_SHA, mode="repromote")
         admitted = control(candidate, 1)
         updated_blocks = [BLOCK[0] | {"digest": DIGEST}]
         frozen = control(generation=2, frozen=True, blocks=updated_blocks)
-        self.assertEqual(guard(admitted, frozen, patch_tag(LEGACY_BASE, REVERTED_SHA), LEGACY_BASE,
-                               {VALUES_PATH, CONTROL_PATH}, {V1}), "rollback")
+        withdrawn = patch_image(PINNED_BASE, ImageIdentity(REVERTED_SHA, DIGEST))
+        self.assertEqual(guard(admitted, frozen, withdrawn, PINNED_BASE,
+                               {VALUES_PATH, CONTROL_PATH}, {PINNED_IMAGE}), "rollback")
 
     def test_prior_closed_pr_requires_reviewed_repromotion(self):
         reader = Mock()
@@ -208,66 +235,57 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "Prior closed"):
             check_rejection_history(reader, self.state.request)
 
-    def test_merge_checks_exact_parents_and_reads_trusted_control(self):
-        head, merge = "d" * 40, "e" * 40
-        active = {"generation": 1, "frozen": False, "request": self.candidate,
-                  "blocked_images": BLOCK}
-        inactive = active | {"generation": 0, "frozen": True, "request": None}
-        with patch("scripts.check_promotion.git", side_effect=[
-            f"{merge} {BASE_SHA} {head}", f"{VALUES_PATH}\0{CONTROL_PATH}\0",
-            LEGACY_BASE, patch_tag(LEGACY_BASE, NEXT), json.dumps(inactive), json.dumps(active),
-        ]):
-            with self.assertRaisesRegex(PolicyError, "Rollback"):
-                check_merge(Path("."), BASE_SHA, merge, head, self.state.request.branch, CONFIG_REPOSITORY)
-        with patch("scripts.check_promotion.git", return_value=f"{merge} {BASE_SHA} {head}"):
-            with self.assertRaisesRegex(PolicyError, "does not match"):
-                check_merge(Path("."), BASE_SHA, merge, NEXT, self.state.request.branch, CONFIG_REPOSITORY)
+    def merge(self, status, stored=None, head=None):
+        merge = "e" * 40
+        blobs = {
+            f"{BASE_SHA}:{VALUES_PATH}": PINNED_BASE, f"{merge}:{VALUES_PATH}": PINNED_CANDIDATE,
+            f"{BASE_SHA}:{CONTROL_PATH}": json.dumps({"generation": 0, "frozen": False, "request": None,
+                                                      "blocked_images": BLOCK}),
+            f"{merge}:{CONTROL_PATH}": json.dumps({"generation": 1, "frozen": False, "request": self.candidate,
+                                                   "blocked_images": BLOCK}),
+            f"{merge}:{RECEIPT_PATH}": stored,
+        }
 
-    def test_dry_run_cli(self):
-        state = {"generation": 1, "frozen": False, "request": self.candidate,
-                 "blocked_images": BLOCK}
-        with tempfile.TemporaryDirectory() as folder:
-            fixture = Path(folder) / "snapshot.json"
-            fixture.write_text(json.dumps({"control": state, "values": LEGACY_BASE, "evidence": self.proof}))
-            output = subprocess.check_output([
-                sys.executable, "-B", "-m", "scripts.promote_image", "--mode", "dry-run",
-                "--request", "workload-api-g1", "--snapshot", str(fixture),
-            ])
-        preview = json.loads(output)
-        self.assertEqual(preview["action"], "propose")
-        self.assertEqual(preview["branch"], self.state.request.branch)
-        self.assertEqual(preview["values"], patch_tag(LEGACY_BASE, NEXT))
-        print(f"Dry-run fixture: {preview['action']} {preview['branch']}")
+        def git(_, operation, *args):
+            return {
+                "rev-list": lambda: f"{merge} {BASE_SHA} {'d' * 40}",
+                "diff": lambda: "".join(f"{kind}\0{path}\0" for path, kind in status.items()),
+                "ls-tree": lambda: args[-1] if stored else "",
+                "show": lambda: blobs[args[0]],
+            }[operation]()
+
+        with patch("scripts.check_promotion.git", side_effect=git):
+            return check_merge(Path("."), BASE_SHA, merge, head or "d" * 40, self.state.request.branch,
+                               CONFIG_REPOSITORY)
+
+    def test_merge_reads_the_receipt_and_checks_exact_parents(self):
+        status = {VALUES_PATH: "M", CONTROL_PATH: "M", RECEIPT_PATH: "A"}
+        self.assertEqual(self.merge(status, receipt_text(self.receipt)), "release")
+        with self.assertRaisesRegex(PolicyError, "needs the stored receipt"):
+            self.merge(status)
+        with self.assertRaisesRegex(PolicyError, "does not match the trusted base"):
+            self.merge(status, receipt_text(self.receipt), head=NEXT)
+
+    def test_stored_receipts_are_immutable(self):
+        for kind in ("M", "D", "T"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(PolicyError, "cannot be changed or removed"):
+                self.merge({VALUES_PATH: "M", CONTROL_PATH: "M", RECEIPT_PATH: kind}, receipt_text(self.receipt))
 
     def test_receipt_archive_digest_and_run_scope(self):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as bundle:
-            bundle.writestr("publication-receipt.json", json.dumps(self.proof["receipt"]))
+            bundle.writestr("publication-receipt.json", json.dumps(self.receipt))
         data = archive.getvalue()
         artifact = {"name": "publication-receipt-1", "expired": False, "id": 1,
                     "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
         reader = GitHubReader("synthetic")
         with patch.object(reader, "get", return_value={"total_count": 1, "artifacts": [artifact]}) as listing:
             with patch.object(reader, "_read", return_value=data):
-                self.assertEqual(reader.receipt(self.state.request), self.proof["receipt"])
+                self.assertEqual(reader.receipt(self.state.request), self.receipt)
             listing.assert_called_once_with(SOURCE, "actions/runs/42/artifacts?name=publication-receipt-1")
             with patch.object(reader, "_read", return_value=data + b"tampered"):
                 with self.assertRaisesRegex(PolicyError, "ZIP digest mismatch"):
                     reader.receipt(self.state.request)
-
-    def test_remote_recovery_checks_bot_files_and_exact_patch(self):
-        head = "d" * 40
-        branch = {"object": {"sha": head}}
-        commit = {"author": {"login": "fixture[bot]"}, "parents": [{"sha": BASE_SHA}],
-                  "files": [{"filename": VALUES_PATH}]}
-        state = {"generation": 1, "frozen": False, "request": self.candidate,
-                 "blocked_images": BLOCK}
-        reader = Mock()
-        reader.get.side_effect = [[], branch, commit]
-        reader.file.side_effect = [LEGACY_BASE, json.dumps(state), patch_tag(LEGACY_BASE, NEXT)]
-        self.assertEqual(inspect_remote(reader, BASE_SHA, self.state.request, "fixture[bot]"), "branch")
-        reader.get.side_effect = [[], branch, commit | {"author": {"login": "other"}}]
-        self.assertEqual(inspect_remote(reader, BASE_SHA, self.state.request, "fixture[bot]"), "foreign")
 
     def test_http_failure_does_not_log_response_body(self):
         error = urllib.error.HTTPError("https://example.invalid", 401, "redact this", {}, io.BytesIO(b""))

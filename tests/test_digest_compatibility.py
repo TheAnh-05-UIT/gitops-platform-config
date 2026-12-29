@@ -47,10 +47,13 @@ class DigestCompatibilityTests(unittest.TestCase):
         self.assertEqual(guard(state, state, pinned, promoted, {VALUES_PATH},
                                head_ref=state.request.branch), "promotion")
         wrong = patch_image(VALUES, ImageIdentity(CANDIDATE, OLD_DIGEST))
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "Pin differs from approved digest"):
             guard(state, state, pinned, wrong, {VALUES_PATH}, head_ref=state.request.branch)
+        wrong_sha = patch_image(VALUES, ImageIdentity("e" * 40, DIGEST))
+        with self.assertRaisesRegex(PolicyError, "Image does not match the trusted request"):
+            guard(state, state, pinned, wrong_sha, {VALUES_PATH}, head_ref=state.request.branch)
         tag_only = VALUES.replace(CURRENT, CANDIDATE)
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "Cannot remove digest pinning"):
             guard(state, state, pinned, tag_only, {VALUES_PATH}, head_ref=state.request.branch)
 
     def test_first_pin_keeps_current_source_and_existing_pin_cannot_be_rebound(self):
@@ -76,11 +79,11 @@ class DigestCompatibilityTests(unittest.TestCase):
                     "blocked_images": BLOCKS + [{"sha": CANDIDATE, "digest": DIGEST, "reason": "Synthetic rollback"}]}
         paused = read_state(rollover)
         self.assertEqual(guard(state, paused, withdrawn, target, paths, {prior}), "rollback")
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "prior image from trusted config history"):
             guard(state, paused, withdrawn, target, paths, {CURRENT})
         alias = ImageIdentity(CURRENT, DIGEST)
         tempting = patch_image(withdrawn, alias)
-        with self.assertRaises(PolicyError):
+        with self.assertRaisesRegex(PolicyError, "Rollback target is blocked"):
             guard(state, paused, withdrawn, tempting, paths, {alias})
 
     @unittest.skipUnless(shutil.which("helm"), "Helm required")
@@ -91,8 +94,13 @@ class DigestCompatibilityTests(unittest.TestCase):
             command = ["helm", "template", "workload-api", "./apps/workload-api", "-f", str(values)]
             result = subprocess.check_output(command, cwd=ROOT)
             validate_rendered([doc for doc in yaml.safe_load_all(result) if doc], ImageIdentity(CANDIDATE, DIGEST))
-            values.write_text(VALUES.replace("replicaCount", '  digest: "sha256:wrong"\nreplicaCount'), encoding="utf-8")
-            self.assertNotEqual(subprocess.run(command, cwd=ROOT, capture_output=True).returncode, 0)
+            malformed = VALUES.replace("replicaCount", '  digest: "sha256:wrong"\nreplicaCount')
+            values.write_text(malformed, encoding="utf-8")
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("digest", result.stderr)
+            with self.assertRaisesRegex(PolicyError, "Invalid image digest"):
+                image_identity(malformed)
 
     @unittest.skipUnless(shutil.which("helm"), "Helm required")
     def test_surface_render_rejects_a_literal_changed_image(self):
@@ -112,24 +120,35 @@ class DigestCompatibilityTests(unittest.TestCase):
             return str(len(body.encode())) if args[1] == "-s" else body
 
         with patch("scripts.check_promotion.git", side_effect=read_object):
-            verify_workload_surface(ROOT, CURRENT)
             values_id = sha_for_path[VALUES_PATH]
             default = content[values_id]
+            image = yaml.safe_load(default)["image"]
+            self.assertEqual(verify_workload_surface(ROOT, CURRENT), f"{IMAGE_REPOSITORY}@{image['digest']}")
             for option in ("networkPolicy", "autoscaling", "namespaceBudget"):
                 with self.subTest(option=option):
                     data = yaml.safe_load(default)
                     data[option]["enabled"] = True
                     content[values_id] = yaml.safe_dump(data)
-                    verify_workload_surface(ROOT, CURRENT)
-                    mock_with_tag = data["image"]["tag"]
-                    self.assertEqual(render_promotion(ROOT, CURRENT, mock_with_tag),
-                                     f"{IMAGE_REPOSITORY}:{mock_with_tag}")
-            content[values_id] = default
+                    self.assertEqual(render_promotion(ROOT, CURRENT, image["tag"]),
+                                     f"{IMAGE_REPOSITORY}@{image['digest']}")
             sha = sha_for_path["apps/workload-api/templates/deployment.yaml"]
             original = content[sha]
-            content[sha] = original.replace("{{ .Values.image.repository }}:{{ .Values.image.tag }}", "fixture/wrong:v1")
-            with self.assertRaisesRegex(PolicyError, "does not match guarded values"):
-                verify_workload_surface(ROOT, CURRENT)
+            legacy = yaml.safe_load(default)
+            del legacy["image"]["digest"]
+            for values, reference, template_image in (
+                (default, f"{IMAGE_REPOSITORY}@{image['digest']}",
+                 "{{ .Values.image.repository }}@{{ .Values.image.digest }}"),
+                (yaml.safe_dump(legacy), f"{IMAGE_REPOSITORY}:{image['tag']}",
+                 "{{ .Values.image.repository }}:{{ .Values.image.tag }}"),
+            ):
+                with self.subTest(reference=reference):
+                    content[values_id] = values
+                    content[sha] = original
+                    self.assertEqual(verify_workload_surface(ROOT, CURRENT), reference)
+                    content[sha] = original.replace(template_image, "fixture/wrong:v1")
+                    with self.assertRaisesRegex(PolicyError, "does not match guarded values"):
+                        verify_workload_surface(ROOT, CURRENT)
+            content[values_id] = default
             content[sha] = original
             extra = "f" * 40
             sha_for_path["apps/workload-api/templates/extra.yaml"] = extra

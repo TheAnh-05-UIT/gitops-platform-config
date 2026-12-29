@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from scripts.promotion_policy import CONFIG_REPOSITORY, CONTROL_PATH, VALUES_PATH
 from scripts.submit_promotion import GitHubPromotionWriter, main, submit_promotion
-from test_promotion import BASE, BASE_SHA, BLOCK, NEXT, request
+from test_promotion import BASE_SHA, BLOCK, NEXT, PINNED_BASE, PINNED_CANDIDATE, PINNED_IMAGE, request
 
 HEAD = "d" * 40
 BOT = "fixture-app[bot]"
@@ -14,22 +14,21 @@ BOT = "fixture-app[bot]"
 class PromotionWriterTests(unittest.TestCase):
     def setUp(self):
         self.config, self.source, self.writer = Mock(), Mock(), Mock()
-        self.request = request()
+        self.request = request(expected_tag=PINNED_IMAGE.tag)
         self.control = {"generation": 1, "frozen": False, "request": self.request, "blocked_images": BLOCK}
         self.config.file.side_effect = self.read_file
         self.source.head.return_value = NEXT
         self.branch = f"promotion/workload-api/g1-{NEXT}"
-        self.expected = BASE.replace(self.request["expected_tag"], NEXT)
+        self.expected = PINNED_CANDIDATE
         self.config.head.return_value = BASE_SHA
         self.config.get.side_effect = self.get
         self.ref = None
         self.pull = None
 
     def read_file(self, repo, path, ref):
-        import json
         if path == CONTROL_PATH:
             return json.dumps(self.control)
-        return BASE if ref == BASE_SHA else self.expected
+        return PINNED_BASE if ref == BASE_SHA else self.expected
 
     def get(self, repo, endpoint, **kwargs):
         self.assertEqual(repo, CONFIG_REPOSITORY)

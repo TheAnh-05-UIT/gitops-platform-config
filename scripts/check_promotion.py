@@ -39,7 +39,7 @@ PUBLISH_JOBS = {
 def git(repository, *args):
     try:
         return subprocess.check_output(
-            ["git", *args], cwd=repository, stderr=subprocess.DEVNULL, timeout=30,
+            ["git", "-c", "diff.ignoreSubmodules=none", *args], cwd=repository, stderr=subprocess.DEVNULL, timeout=30,
         ).decode("utf-8")
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise PolicyError("Required Git objects are inaccessible") from None
@@ -143,13 +143,18 @@ def surface_review_marker(number, base, head, merge, operation):
     return "config-surface-approval-sha256:" + hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
 
 
+# Plain names only. A directory has no dot, so it cannot take the place of a file that a tool writes.
+DOCUMENTATION = re.compile(r"(?:\.github/)?(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.md")
+
+
 def is_documentation(path, mode):
     """A Markdown file in a chart can be a manifest, or break the file limits of the release check.
 
-    A link or submodule is never documentation: one link out of the repository stops Argo CD.
+    A link out of the repository, or a path near the system limit, stops Argo CD for every service.
     """
-    return (path.endswith(".md") and mode in ("100644", "000000")
-            and not path.lower().startswith(("apps/", "catalog/")))
+    if not path.endswith(".md") or path.lower().startswith(("apps/", "catalog/")):
+        return False
+    return mode == "000000" or mode == "100644" and len(path) <= 200 and DOCUMENTATION.fullmatch(path) is not None
 
 
 # The two lines that the portal may propose. The regions are those of optimizer/data/regions.csv

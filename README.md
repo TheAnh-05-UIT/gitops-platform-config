@@ -1,6 +1,6 @@
 # GitOps configuration
 
-The desired state that Argo CD deploys, and the policy that decides which image may enter it. Changes arrive only through reviewed pull requests to `main`. Part of the [GitOps Platform](https://github.com/TheAnh-05-UIT/gitops-platform).
+The desired state that Argo CD deploys, and the policy that decides which image may enter it. Changes reach `main` only through reviewed pull requests. Part of the [GitOps Platform](https://github.com/TheAnh-05-UIT/gitops-platform).
 
 | Path | Holds |
 | --- | --- |

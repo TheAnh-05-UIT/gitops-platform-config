@@ -148,8 +148,8 @@ def is_documentation(path):
     return path.endswith(".md") and not path.lower().startswith(("apps/", "catalog/"))
 
 
-# The two lines that the portal may propose, with the values that it offers.
-# The portal reads its regions from optimizer/data/regions.csv in the platform repository.
+# The two lines that the portal may propose. The regions are those of optimizer/data/regions.csv
+# in the platform repository. A snapshot may offer another region, which then needs an approval.
 PLACEMENT_LINES = (
     re.compile(r"(?m)^(replicaCount:[ \t]*)[1-3](?=[ \t]*(?:#[^\r\n]*)?\r?$)"),
     re.compile(r"(?m)^(nodeSelector:[ \t]*\r?\n[ \t]+idp\.example\.com/region:[ \t]*)"

@@ -130,6 +130,24 @@ class CandidateTests(unittest.TestCase):
                 git(self.root, "read-tree", self.base)
                 self.assertTrue(touches_deployment_surface(self.root, self.base, merge))
 
+    def test_documentation_with_an_unusual_path_needs_an_approval(self):
+        # Argo CD cannot walk a path near the system limit, and git cannot check out a name over 255 bytes.
+        blob = git(self.root, "hash-object", "-w", "promotion/workload-api.yaml")
+        deep = "docs/" + ("d" * 250 + "/") * 15 + "x.md"
+        for path in (deep, "docs/" + "a" * 300 + ".md", "rendered.yaml/x.md", "docs/two words.md"):
+            with self.subTest(path=path[:40]):
+                git(self.root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+                merge = git(self.root, "commit-tree", git(self.root, "write-tree"), "-p", self.base, "-m", "candidate")
+                git(self.root, "read-tree", self.base)
+                self.assertTrue(touches_deployment_surface(self.root, self.base, merge))
+                self.assertFalse(touches_deployment_surface(self.root, merge, self.base), "A removal needs no approval")
+
+    def test_git_settings_cannot_hide_a_submodule(self):
+        git(self.root, "config", "diff.ignoreSubmodules", "all")
+        git(self.root, "update-index", "--add", "--cacheinfo", f"160000,{self.base},docs/module.md")
+        merge = git(self.root, "commit-tree", git(self.root, "write-tree"), "-p", self.base, "-m", "candidate")
+        self.assertTrue(touches_deployment_surface(self.root, self.base, merge))
+
     def test_documentation_in_a_chart_needs_an_approval(self):
         # The release check limits the files of a chart, so one bad file would stop later releases.
         self.append("apps/workload-api/release notes.md", "Text\n")

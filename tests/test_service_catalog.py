@@ -207,6 +207,9 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(subprocess.run([*command, "--unreleased"], capture_output=True).returncode, 0)
 
     def test_receipts_need_a_release(self):
+        # A released service already has a folder here, and this test needs a file with that name.
+        shutil.rmtree(self.root / "promotion/receipts", ignore_errors=True)
+        self.base = self.commit()
         for path in ("promotion/receipts/unknown/x.json", "promotion/receipts/workload-api"):
             with self.subTest(path=path):
                 self.append(path, "{}")

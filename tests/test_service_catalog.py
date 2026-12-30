@@ -120,7 +120,10 @@ class CandidateTests(unittest.TestCase):
 
     def change_values(self, **changes):
         path = self.root / "apps/workload-api/values.yaml"
-        path.write_text(yaml.safe_dump(yaml.safe_load((ROOT / "apps/workload-api/values.yaml").read_text()) | changes))
+        values = yaml.safe_load((ROOT / "apps/workload-api/values.yaml").read_text())
+        path.write_text(yaml.safe_dump(values))
+        self.base = self.commit()
+        path.write_text(yaml.safe_dump(values | changes))
         self.candidate()
         return touches_deployment_surface(self.root, self.base, self.merge)
 
@@ -129,9 +132,30 @@ class CandidateTests(unittest.TestCase):
         self.assertFalse(self.change_values(replicaCount=3, nodeSelector=selector))
         for change in ({"migration": {"command": ["python", "-c", "print(1)"]}}, {"canary": SharedChartTests.CANARY},
                        {"networkPolicy": {"enabled": False, "allowedIngress": []}}, {"replicaCount": "3"},
+                       {"replicaCount": 0}, {"replicaCount": 500}, {"nodeSelector": {"idp.example.com/region": "nowhere"}},
                        {"postgres": {"enabled": True, "storage": "1Gi"}}, {"nodeSelector": selector | {"other": "x"}}):
             with self.subTest(change=change):
                 self.assertTrue(self.change_values(**change))
+
+    def test_values_that_only_python_reads_as_equal_need_an_approval(self):
+        path = self.root / "apps/workload-api/values.yaml"
+        text = path.read_text()
+        for old, new in (("  enabled: false", "  enabled: 0"), ("maxReplicas: 3", "maxReplicas: 0b11")):
+            with self.subTest(new=new):
+                self.assertIn(old, text)
+                path.write_text(text.replace(old, new, 1))
+                self.candidate()
+                self.assertTrue(touches_deployment_surface(self.root, self.base, self.merge))
+
+    def test_every_other_file_needs_an_approval(self):
+        # The guard runs from the repository root, so a module there would replace a library.
+        for path in ("zipfile.py", "yaml/__init__.py", ".github/actions/x/action.yml", "tests/test_promotion.py",
+                     ".gitattributes", "observability/metrics/x.yaml"):
+            with self.subTest(path=path):
+                self.append(path, "\n")
+                self.candidate()
+                self.assertTrue(touches_deployment_surface(self.root, self.base, self.merge))
+                self.base = self.head
 
     def test_guard_accepts_a_canary(self):
         self.change_values(canary=SharedChartTests.CANARY)

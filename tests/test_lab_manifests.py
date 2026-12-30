@@ -120,6 +120,19 @@ class LabManifestsTest(unittest.TestCase):
         self.assertIn("ResourceQuota", documents)
         self.assertIn("LimitRange", documents)
 
+    def test_ingress_controller_can_reach_the_pods_with_the_default_policy(self):
+        settings = ["ingress.enabled=true", "ingress.className=traefik", "ingress.host=workload.example.test",
+                    "ingress.tlsSecretName=tls"]
+        documents = self.assert_rendered(*(item for value in settings for item in ("--set", value)))
+        peers = documents["NetworkPolicy"]["spec"]["ingress"][0]["from"]
+        self.assertIn({
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}},
+        }, peers)
+        self.assertEqual(len(peers), 2)
+        closed = self.assert_rendered()["NetworkPolicy"]["spec"]["ingress"][0]["from"]
+        self.assertEqual(len(closed), 1)
+
     def test_invalid_ingress_and_peers_fail_render(self):
         cases = [
             ("ingress.enabled=true",),

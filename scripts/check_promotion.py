@@ -143,9 +143,13 @@ def surface_review_marker(number, base, head, merge, operation):
     return "config-surface-approval-sha256:" + hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
 
 
-def is_documentation(path):
-    """A Markdown file in a chart can be a manifest, or break the file limits of the release check."""
-    return path.endswith(".md") and not path.lower().startswith(("apps/", "catalog/"))
+def is_documentation(path, mode):
+    """A Markdown file in a chart can be a manifest, or break the file limits of the release check.
+
+    A link or submodule is never documentation: one link out of the repository stops Argo CD.
+    """
+    return (path.endswith(".md") and mode in ("100644", "000000")
+            and not path.lower().startswith(("apps/", "catalog/")))
 
 
 # The two lines that the portal may propose. The regions are those of optimizer/data/regions.csv
@@ -171,11 +175,12 @@ def touches_deployment_surface(repository, base, merge):
     The guard and the bot run from the repository root, so any new file there can change them.
     """
     values = {service.values_path for service in CATALOG.values()}
-    paths = {path for path in git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0") if path}
-    if any(not is_documentation(path) for path in paths - values):
+    raw = git(repository, "diff", "--no-renames", "--raw", "-z", base, merge).split("\0")
+    paths = {path: entry.split()[1] for entry, path in zip(raw[::2], raw[1::2])}
+    if any(not is_documentation(path, mode) for path, mode in paths.items() if path not in values):
         return True
     return any(without_placement(git(repository, "show", f"{base}:{path}"))
-               != without_placement(git(repository, "show", f"{merge}:{path}")) for path in paths & values)
+               != without_placement(git(repository, "show", f"{merge}:{path}")) for path in paths.keys() & values)
 
 
 def verify_workload_surface(repository, merge, *, expected_tag=None, service=WORKLOAD_API):

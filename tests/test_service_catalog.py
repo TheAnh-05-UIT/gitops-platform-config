@@ -118,6 +118,18 @@ class CandidateTests(unittest.TestCase):
         self.candidate()
         self.assertFalse(touches_deployment_surface(self.root, self.base, self.merge))
 
+    def test_documentation_that_is_not_a_regular_file_needs_an_approval(self):
+        # Argo CD refuses the whole repository when any symlink points outside it.
+        link = git(self.root, "hash-object", "-w", "promotion/workload-api.yaml")
+        for mode, target, path in (("120000", link, "docs/link.md"), ("160000", self.base, "docs/module.md"),
+                                   ("120000", link, "README.md")):
+            with self.subTest(mode=mode, path=path):
+                git(self.root, "update-index", "--add", "--cacheinfo", f"{mode},{target},{path}")
+                tree = git(self.root, "write-tree")
+                merge = git(self.root, "commit-tree", tree, "-p", self.base, "-m", "candidate")
+                git(self.root, "read-tree", self.base)
+                self.assertTrue(touches_deployment_surface(self.root, self.base, merge))
+
     def test_documentation_in_a_chart_needs_an_approval(self):
         # The release check limits the files of a chart, so one bad file would stop later releases.
         self.append("apps/workload-api/release notes.md", "Text\n")

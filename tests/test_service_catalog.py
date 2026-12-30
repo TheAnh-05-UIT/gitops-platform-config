@@ -114,9 +114,15 @@ class CandidateTests(unittest.TestCase):
             verify_workload_surface(self.root, self.merge)
 
     def test_plain_documentation_needs_no_approval(self):
-        self.append("apps/workload-api/README.md", "\nText\n")
+        self.append("docs/README.md", "\nText\n")
         self.candidate()
         self.assertFalse(touches_deployment_surface(self.root, self.base, self.merge))
+
+    def test_documentation_in_a_chart_needs_an_approval(self):
+        # The release check limits the files of a chart, so one bad file would stop later releases.
+        self.append("apps/workload-api/release notes.md", "Text\n")
+        self.candidate()
+        self.assertTrue(touches_deployment_surface(self.root, self.base, self.merge))
 
     def change_values(self, **changes):
         path = self.root / "apps/workload-api/values.yaml"
@@ -128,11 +134,13 @@ class CandidateTests(unittest.TestCase):
         return touches_deployment_surface(self.root, self.base, self.merge)
 
     def test_only_placement_values_need_no_approval(self):
-        selector = {"idp.example.com/region": "ap-south-1"}
+        selector = {"idp.example.com/region": "eu-west-1"}
         self.assertFalse(self.change_values(replicaCount=3, nodeSelector=selector))
         for change in ({"migration": {"command": ["python", "-c", "print(1)"]}}, {"canary": SharedChartTests.CANARY},
                        {"networkPolicy": {"enabled": False, "allowedIngress": []}}, {"replicaCount": "3"},
                        {"replicaCount": 0}, {"replicaCount": 500}, {"nodeSelector": {"idp.example.com/region": "nowhere"}},
+                       {"nodeSelector": {"idp.example.com/region": "zz-nowhere-9"}},
+                       {"nodeSelector": {"idp.example.com/region": "<placement>"}},
                        {"postgres": {"enabled": True, "storage": "1Gi"}}, {"nodeSelector": selector | {"other": "x"}}):
             with self.subTest(change=change):
                 self.assertTrue(self.change_values(**change))

@@ -130,6 +130,9 @@ class LabManifestsTest(unittest.TestCase):
             "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}},
         }, peers)
         self.assertEqual(len(peers), 2)
+        settings[1] = "ingress.className=nginx"
+        other = self.assert_rendered(*(item for value in settings for item in ("--set", value)))
+        self.assertEqual(len(other["NetworkPolicy"]["spec"]["ingress"][0]["from"]), 1)
         closed = self.assert_rendered()["NetworkPolicy"]["spec"]["ingress"][0]["from"]
         self.assertEqual(len(closed), 1)
 

@@ -144,23 +144,24 @@ def surface_review_marker(number, base, head, merge, operation):
 
 
 def is_documentation(path):
-    """Helm renders every file in templates, so a Markdown file there is a manifest."""
-    return path.endswith(".md") and "templates" not in path.lower().split("/")
+    """A Markdown file in a chart can be a manifest, or break the file limits of the release check."""
+    return path.endswith(".md") and not path.lower().startswith(("apps/", "catalog/"))
 
 
 # The two lines that the portal may propose, with the values that it offers.
+# The portal reads its regions from optimizer/data/regions.csv in the platform repository.
 PLACEMENT_LINES = (
     re.compile(r"(?m)^(replicaCount:[ \t]*)[1-3](?=[ \t]*(?:#[^\r\n]*)?\r?$)"),
     re.compile(r"(?m)^(nodeSelector:[ \t]*\r?\n[ \t]+idp\.example\.com/region:[ \t]*)"
-               r"[a-z]{2}(?:-[a-z]+)+-[0-9](?=[ \t]*(?:#[^\r\n]*)?\r?$)"),
+               r"(?:us-east-1|eu-west-1|ap-southeast-1)(?=[ \t]*(?:#[^\r\n]*)?\r?$)"),
 )
 
 
 def without_placement(text):
     """Mask the placement lines. Comparing text avoids YAML that Python and Helm read differently."""
-    load_yaml(text)
+    load_yaml(text)  # Refuses a NUL character, so no file can contain the mask itself.
     for line in PLACEMENT_LINES:
-        text = line.sub(r"\1<placement>", text)
+        text = line.sub("\\1\0", text)
     return text
 
 

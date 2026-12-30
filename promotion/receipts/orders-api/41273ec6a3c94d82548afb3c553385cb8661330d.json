@@ -1,0 +1,15 @@
+{
+  "archive_sha256": "96eabe096fd2f413d233f5884610a541cb59e642f95897504463a9736491a742",
+  "digest": "sha256:3a0c15ca028a352199b03b430e2b9a6610eef26b8e6b5e90f06d40d583a1ffc8",
+  "image": "ghcr.io/theanh-05-uit/gitops-platform-orders-api:41273ec6a3c94d82548afb3c553385cb8661330d",
+  "image_id": "sha256:8b0e4822b692056635e752ffb4f2dec063070acbd92cc105f32a062a30634aab",
+  "media_type": "application/vnd.docker.distribution.manifest.v2+json",
+  "published_at": "2026-12-30T05:26:58+00:00",
+  "repository": "theanh-05-uit/gitops-platform-workload-api",
+  "run_attempt": 1,
+  "run_id": 52686422862,
+  "scanner_version": "v0.76.2",
+  "sha": "41273ec6a3c94d82548afb3c553385cb8661330d",
+  "version": 1,
+  "workflow": ".github/workflows/orders-api.yml"
+}

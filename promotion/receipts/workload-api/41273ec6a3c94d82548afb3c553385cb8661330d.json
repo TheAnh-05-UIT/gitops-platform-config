@@ -1,0 +1,15 @@
+{
+  "archive_sha256": "ff8243965b6a15750949651503c30e72fc069fda21e1cd10023bef7a3c3b4afe",
+  "digest": "sha256:eae40ca2ebb30e3acdfd37ae4043b41490e06dea7209f327d63857d922f65f7e",
+  "image": "ghcr.io/theanh-05-uit/gitops-platform-workload-api:41273ec6a3c94d82548afb3c553385cb8661330d",
+  "image_id": "sha256:d444172c07b1773dc54b963a56233483cf26342698c3515bc876434c91de7bb3",
+  "media_type": "application/vnd.docker.distribution.manifest.v2+json",
+  "published_at": "2026-12-30T05:28:46+00:00",
+  "repository": "theanh-05-uit/gitops-platform-workload-api",
+  "run_attempt": 1,
+  "run_id": 52686422929,
+  "scanner_version": "v0.76.2",
+  "sha": "41273ec6a3c94d82548afb3c553385cb8661330d",
+  "version": 1,
+  "workflow": ".github/workflows/ci.yml"
+}

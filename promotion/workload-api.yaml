@@ -1,17 +1,15 @@
-generation: 5
+generation: 6
 frozen: false
 request:
-  id: workload-api-g5
-  mode: repromote
-  sha: 842be34bb757981cc4dfd20f13f3adbb8dec03c6
-  digest: sha256:56cc800fea7bd2f8126db00595712e360eb6f404bc393f9decf366f551cd391e
-  run_id: 46084662201
+  id: workload-api-g6
+  mode: promote
+  sha: 41273ec6a3c94d82548afb3c553385cb8661330d
+  digest: sha256:eae40ca2ebb30e3acdfd37ae4043b41490e06dea7209f327d63857d922f65f7e
+  run_id: 52686422929
   run_attempt: 1
-  expected_tag: 5ebc4882e4c680dfd7166f073bc34c38c2332c41
-  decision: R3 controlled repromotion after verified rollback. Requires fresh independent
-    review.
-  replaces_blocks:
-  - 842be34bb757981cc4dfd20f13f3adbb8dec03c6
+  expected_tag: 842be34bb757981cc4dfd20f13f3adbb8dec03c6
+  decision: Automatic proposal for publication run 52686422929.
+  replaces_blocks: []
 blocked_images:
 - sha: 2dd86b7d8237da0ae37878ae99bc9cf983e3a9d0
   digest: null

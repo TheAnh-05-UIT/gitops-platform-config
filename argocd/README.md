@@ -45,11 +45,11 @@ kubectl --context $Context -n argocd get appproject workload-lab
 kubectl --context $Context -n argocd get application workload-api
 ```
 
-The Application remains manual. The first comparison may report OutOfSync. The project must show the reviewed source and destination, the namespace must enforce Restricted admission, and the server Service must remain private.
+The Application syncs automatically, prunes removed objects and repairs drift. A merge to `main` is therefore a deployment. The project must show the reviewed source and destination, the namespace must enforce Restricted admission, and the server Service must remain private.
 
-### Separate workload sync approval
+### Verify the first sync
 
-Compare the approved revision through a loopback port-forward and the approved Argo CD operator identity. Verify the deployed image against the trusted promotion receipt. Switch terminals for CLI steps after establishing the port-forward.
+Compare the deployed revision through a loopback port-forward and the approved Argo CD operator identity. Verify the deployed image against the trusted promotion receipt. Switch terminals for CLI steps after establishing the port-forward.
 
 ```powershell
 kubectl --context $Context -n argocd port-forward svc/argocd-server 8443:443 --address 127.0.0.1
@@ -57,16 +57,15 @@ kubectl --context $Context -n argocd port-forward svc/argocd-server 8443:443 --a
 
 ```powershell
 argocd app diff workload-api --server localhost:8443 --revision $Revision
-argocd app sync workload-api --server localhost:8443 --revision $Revision
 argocd app wait workload-api --server localhost:8443 --sync --health --timeout 300
 kubectl --context $Context -n workloads rollout status deployment/workload-api --timeout=5m
 kubectl --context $Context -n workloads get service workload-api
 ```
 
-Run sync only after the owner accepts the source, target, image proof, diff and resource budget. The diff exit status may indicate changes. Inspect the comparison and stop on auth, rendering or trust problems. Use verified certificates and an authenticated CLI session. Confirm the reviewed revision is Synced and Healthy, the deployment has ready Pods and the Service remains ClusterIP. Share only product versions, revision, project and namespace, pod readiness and redacted error/status summaries. Owner approval of this gate leaves hosted publication and promotion freezes in place.
+Apply the Application only after the owner accepts the source, target, image proof and resource budget. Use verified certificates and an authenticated CLI session. Confirm the reviewed revision is Synced and Healthy, the deployment has ready Pods and the Service remains ClusterIP. Share only product versions, revision, project and namespace, pod readiness and redacted error/status summaries.
 
 ### Failure and recovery
 
-On chart, admission, trust or health failure, keep sync manual and stop further mutation. Review sanitized Argo events, pod events and placement and resource constraints. For rollback use the last known trusted Config revision linked to the valid image evidence and review its diff before a separate sync. Reconcile Git with the approved reversion before a later sync. Pruning, uninstalling Argo CD or deleting the namespace requires a separately approved inventory of resources and recovery steps. The controller's CRDs and RBAC can affect other applications. Preserve any needed backups before decommissioning.
+To stop automatic sync during an incident, set `automated.enabled` to `false` in Git, or run `kubectl -n argocd patch application workload-api --type merge -p '{"spec":{"syncPolicy":{"automated":{"enabled":false}}}}'`. Review sanitized Argo events, pod events and placement and resource constraints. Roll back through a release pull request, because automatic sync undoes a manual `argocd app rollback`. Pruning, uninstalling Argo CD or deleting the namespace requires a separately approved inventory of resources and recovery steps. The controller's CRDs and RBAC can affect other applications. Preserve any needed backups before decommissioning.
 
 Controller Pods consume EC2 CPU, memory and local disk. Repository and image pulls use outbound bandwidth through the deployed profile. This gate adds no managed load balancer. Retain headroom for controller restarts, and include its consumption when reviewing whether a larger instance is needed.

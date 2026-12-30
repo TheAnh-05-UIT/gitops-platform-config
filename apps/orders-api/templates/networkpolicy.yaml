@@ -1,0 +1,59 @@
+{{- if dig "enabled" false (.Values.networkPolicy | default dict) }}
+{{- $peers := .Values.networkPolicy.allowedIngress | default list }}
+{{- /* The Traefik that k3s installs must reach the Pods. List any other controller in allowedIngress. */}}
+{{- $traefik := dict "namespace" "kube-system" "podLabels" (dict "app.kubernetes.io/name" "traefik") }}
+{{- $ingress := .Values.ingress | default dict }}
+{{- if and (dig "enabled" false $ingress) (eq (dig "className" "" $ingress) "traefik") (not (has $traefik $peers)) }}
+{{- $peers = append $peers $traefik }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Chart.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Chart.Name }}
+  policyTypes: ["Ingress", "Egress"]
+  {{- if $peers }}
+  ingress:
+    - from:
+        {{- range $peers }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .podLabels | nindent 14 }}
+        {{- end }}
+      ports:
+        - port: 8080
+          protocol: TCP
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if dig "enabled" false (.Values.postgres | default dict) }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .Chart.Name }}-postgres
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+  {{- else }}
+  egress: []
+  {{- end }}
+{{- end }}

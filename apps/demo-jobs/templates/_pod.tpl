@@ -1,7 +1,7 @@
 {{- define "demo-jobs.pod" -}}
 automountServiceAccountToken: false
 nodeSelector:
-  idp.example.com/region: {{ .values.placementRegion | quote }}
+  idp.example.com/region: {{ .placement | quote }}
 securityContext:
   runAsNonRoot: true
   runAsUser: 10001
@@ -10,7 +10,7 @@ securityContext:
     type: RuntimeDefault
 containers:
   - name: {{ .role }}
-    image: "ghcr.io/theanh-05-uit/gitops-platform-workload-api@{{ .values.imageDigest }}"
+    image: {{ .image | quote }}
     command: ["python", "-B", "-m", "workload_api.demo_jobs"]
     args: [{{ .role | quote }}]
     securityContext:

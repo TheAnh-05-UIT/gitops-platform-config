@@ -7,7 +7,7 @@ import unittest
 import yaml
 
 from scripts.check_deployment_policies import check_deployment
-from scripts.promotion_policy import image_tag, patch_tag, validate_rendered
+from scripts.promotion_policy import ImageIdentity, image_identity, patch_image, validate_rendered
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,30 +36,34 @@ class LabManifestsTest(unittest.TestCase):
 
     def test_default_remains_fixed_clusterip_and_preserves_placement_and_image(self):
         documents = self.assert_rendered()
-        self.assertEqual(set(documents), {"Deployment", "Service"})
+        self.assertEqual(set(documents), {"Deployment", "Service", "NetworkPolicy"})
         deployment = documents["Deployment"]
         spec = deployment["spec"]
         self.assertEqual(spec["replicas"], 2)
         pod = spec["template"]["spec"]
         container = pod["containers"][0]
         values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(container["image"], f"{values['image']['repository']}:{values['image']['tag']}")
+        self.assertEqual(container["image"], f"{values['image']['repository']}@{values['image']['digest']}")
         self.assertEqual(pod["nodeSelector"], values["nodeSelector"])
         self.assertEqual(container["resources"], values["resources"])
         self.assertEqual(documents["Service"]["spec"]["type"], "ClusterIP")
         self.assertEqual(documents["Service"]["spec"]["ports"][0]["targetPort"], "http")
         self.assertEqual(check_deployment(deployment), [])
 
-    def test_promotion_patch_changes_only_the_tag_and_still_renders_the_trusted_contract(self):
+    def test_promotion_patch_changes_only_the_image_pair_and_renders_the_pinned_digest(self):
         original = (CHART / "values.yaml").read_text(encoding="utf-8")
-        candidate = "a" * 40
-        patched = patch_tag(original, candidate)
-        self.assertEqual(patch_tag(patched, image_tag(original)), original)
+        candidate = ImageIdentity("a" * 40, "sha256:" + "b" * 64)
+        patched = patch_image(original, candidate)
+        before, after = yaml.safe_load(original), yaml.safe_load(patched)
+        self.assertEqual(after, before | {"image": before["image"] | {
+            "tag": candidate.tag, "digest": candidate.digest,
+        }})
+        self.assertEqual(patch_image(patched, image_identity(original)), original)
         with tempfile.TemporaryDirectory() as directory:
             values = Path(directory) / "values.yaml"
             values.write_text(patched, encoding="utf-8")
             documents = self.assert_rendered("-f", str(values))
-        self.assertEqual(set(documents), {"Deployment", "Service"})
+        self.assertEqual(set(documents), {"Deployment", "Service", "NetworkPolicy"})
         validate_rendered(list(documents.values()), candidate)
 
     def test_restricted_pod_has_writable_tmp_and_http_probes(self):
@@ -76,8 +80,10 @@ class LabManifestsTest(unittest.TestCase):
             "capabilities": {"drop": ["ALL"]},
         })
         self.assertEqual(container["volumeMounts"], [{"name": "tmp", "mountPath": "/tmp"}])
-        for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+        for probe in ("startupProbe", "readinessProbe"):
             self.assertEqual(container[probe]["httpGet"], {"path": "/healthz", "port": "http"})
+        self.assertEqual(container["livenessProbe"]["tcpSocket"], {"port": "http"})
+        self.assertNotIn("httpGet", container["livenessProbe"])
 
     def test_policy_rejects_unsafe_pod(self):
         deployment = self.assert_rendered()["Deployment"]
@@ -114,13 +120,29 @@ class LabManifestsTest(unittest.TestCase):
         self.assertIn("ResourceQuota", documents)
         self.assertIn("LimitRange", documents)
 
+    def test_ingress_controller_can_reach_the_pods_with_the_default_policy(self):
+        settings = ["ingress.enabled=true", "ingress.className=traefik", "ingress.host=workload.example.test",
+                    "ingress.tlsSecretName=tls"]
+        documents = self.assert_rendered(*(item for value in settings for item in ("--set", value)))
+        peers = documents["NetworkPolicy"]["spec"]["ingress"][0]["from"]
+        self.assertIn({
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}},
+        }, peers)
+        self.assertEqual(len(peers), 2)
+        settings[1] = "ingress.className=nginx"
+        other = self.assert_rendered(*(item for value in settings for item in ("--set", value)))
+        self.assertEqual(len(other["NetworkPolicy"]["spec"]["ingress"][0]["from"]), 1)
+        closed = self.assert_rendered()["NetworkPolicy"]["spec"]["ingress"][0]["from"]
+        self.assertEqual(len(closed), 1)
+
     def test_invalid_ingress_and_peers_fail_render(self):
         cases = [
             ("ingress.enabled=true",),
             ("networkPolicy.enabled=true", "networkPolicy.allowedIngress[0].namespace=kube-system"),
             ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=*.example.test", "ingress.tlsSecretName=tls"),
             ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=10.0.0.1", "ingress.tlsSecretName=tls"),
-            ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=workload.example.test", "ingress.tlsSecretName=tls", "networkPolicy.enabled=true"),
+            ("ingress.enabled=true", "ingress.className=traefik", "ingress.host=workload.example.test", "ingress.tlsSecretName=tls", "networkPolicy.allowedIngress=null"),
         ]
         for settings in cases:
             with self.subTest(settings=settings):
@@ -148,14 +170,14 @@ class LabManifestsTest(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(render(*arguments).returncode, 0)
 
-    def test_argo_uses_a_narrow_project_and_reviewed_sync(self):
+    def test_argo_uses_a_narrow_project_and_automatic_sync(self):
         application = yaml.safe_load((ROOT / "argocd/applications/workload-api.yaml").read_text(encoding="utf-8"))
         project = yaml.safe_load((ROOT / "argocd/projects/workload-lab.yaml").read_text(encoding="utf-8"))
         namespace = yaml.safe_load((ROOT / "argocd/namespaces/workloads.yaml").read_text(encoding="utf-8"))
         spec = application["spec"]
         self.assertEqual(spec["source"], {"repoURL": REPO, "targetRevision": "main", "path": "apps/workload-api"})
         self.assertEqual(spec["project"], project["metadata"]["name"])
-        self.assertIs(spec["syncPolicy"]["automated"]["enabled"], False)
+        self.assertEqual(spec["syncPolicy"]["automated"], {"enabled": True, "prune": True, "selfHeal": True})
         self.assertEqual(project["spec"]["sourceRepos"], [REPO])
         self.assertEqual(project["spec"]["destinations"], [spec["destination"]])
         self.assertEqual(project["spec"]["clusterResourceWhitelist"], [])

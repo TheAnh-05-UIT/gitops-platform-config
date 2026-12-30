@@ -1,6 +1,8 @@
 name: Validate deployment config
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -8,14 +10,33 @@ permissions:
   contents: read
 
 jobs:
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: 'v4.3.2'
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'PyYAML==6.0.3'
+      - run: python -B -m unittest discover -s tests -v
+
   validate:
     name: Validate workload manifests
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out config repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Check out trusted config base
@@ -24,7 +45,9 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: trusted-policy
           persist-credentials: false
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            catalog
 
       - name: Install Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
@@ -39,11 +62,28 @@ jobs:
       - name: Install YAML parser
         run: python -m pip install 'PyYAML==6.0.3'
 
-      - name: Lint Helm chart
-        run: helm lint ./apps/workload-api
+      - name: Lint, render and check every service
+        run: |
+          for service in $(python -B -m scripts.service_catalog names); do
+            helm lint "apps/$service"
+            helm template "$service" "apps/$service" > rendered.yaml
+            # The trusted check needs a running workload. Before the first release there may be none.
+            if grep -qE '^  tag: "?0{40}"?$' "apps/$service/values.yaml"; then
+              python scripts/check_deployment_policies.py --unreleased rendered.yaml
+            else
+              python trusted-policy/scripts/check_deployment_policies.py rendered.yaml
+            fi
+          done
 
-      - name: Render Kubernetes manifests
-        run: helm template workload-api ./apps/workload-api > rendered.yaml
-
-      - name: Check deployment policies
-        run: python trusted-policy/scripts/check_deployment_policies.py rendered.yaml
+      # Early feedback without credentials. The trusted workflow makes the decision.
+      - name: Check release structure
+        working-directory: trusted-policy
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          helm template workload-api ../apps/workload-api > ../rendered.yaml
+          python -B -m scripts.check_promotion --repository .. --base "$BASE" --merge "$GITHUB_SHA" \
+            --head "$HEAD" --head-ref "$HEAD_REF" --head-repository "$HEAD_REPOSITORY" --rendered ../rendered.yaml

@@ -1,0 +1,28 @@
+{{- $canary := .Values.canary | default dict }}
+{{- if $canary.enabled }}
+{{- $requests := printf "%s_http_requests_total" (replace "-" "_" .Chart.Name) }}
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: {{ .Chart.Name }}
+spec:
+  args:
+    - name: canary-hash
+  metrics:
+    # Without traffic the result is empty or NaN. Then neither condition holds, the run is
+    # inconclusive and the rollout pauses for a person.
+    - name: server-error-ratio
+      initialDelay: {{ $canary.initialDelay }}
+      interval: {{ $canary.interval }}
+      count: {{ $canary.checks }}
+      failureLimit: 1
+      inconclusiveLimit: 1
+      successCondition: len(result) > 0 && !isNaN(result[0]) && result[0] <= {{ $canary.maxErrorRatio }}
+      failureCondition: len(result) > 0 && !isNaN(result[0]) && result[0] > {{ $canary.maxErrorRatio }}
+      provider:
+        prometheus:
+          address: {{ $canary.prometheus }}
+          query: |
+            (sum(rate({{ $requests }}{pod_template_hash="{{ "{{args.canary-hash}}" }}",status_class="5xx"}[{{ $canary.window }}])) or vector(0))
+            / sum(rate({{ $requests }}{pod_template_hash="{{ "{{args.canary-hash}}" }}"}[{{ $canary.window }}]))
+{{- end }}

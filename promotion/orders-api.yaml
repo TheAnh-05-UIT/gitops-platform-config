@@ -1,4 +1,13 @@
-generation: 0
+generation: 1
 frozen: false
-request: null
+request:
+  id: orders-api-g1
+  mode: promote
+  sha: 41273ec6a3c94d82548afb3c553385cb8661330d
+  digest: sha256:3a0c15ca028a352199b03b430e2b9a6610eef26b8e6b5e90f06d40d583a1ffc8
+  run_id: 52686422862
+  run_attempt: 1
+  expected_tag: '0000000000000000000000000000000000000000'
+  decision: Automatic proposal for publication run 52686422862.
+  replaces_blocks: []
 blocked_images: []

@@ -42,10 +42,10 @@ class TrustedPromotionTests(unittest.TestCase):
         self.jobs = [{"name": name, "conclusion": "success",
                       "steps": [{"name": step, "conclusion": "success"} for step in names]}
                      for name, names in (
-                         ("release / Build and smoke", ["Build image", "Test the running image", "Upload tested image"]),
-                         ("release / Scan image", ["Verify image archive", "Scan image with Trivy", "Scan image secrets",
+                         ("workload-api / Build and smoke", ["Build image", "Test the running image", "Upload tested image"]),
+                         ("workload-api / Scan image", ["Verify image archive", "Scan image with Trivy", "Scan image secrets",
                                          "Generate SBOM from tested image", "Upload image SBOM"]),
-                         ("release / Publish image", ["Verify image archive", "Load the scanned image",
+                         ("workload-api / Publish image", ["Verify image archive", "Load the scanned image",
                                             "Publish image to GHCR", "Upload verified publication receipt"]),
                      )]
         self.review = {

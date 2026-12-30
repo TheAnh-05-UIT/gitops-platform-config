@@ -1,4 +1,11 @@
 {{- if dig "enabled" false (.Values.networkPolicy | default dict) }}
+{{- $peers := .Values.networkPolicy.allowedIngress | default list }}
+{{- /* The Traefik that k3s installs must reach the Pods. List any other controller in allowedIngress. */}}
+{{- $traefik := dict "namespace" "kube-system" "podLabels" (dict "app.kubernetes.io/name" "traefik") }}
+{{- $ingress := .Values.ingress | default dict }}
+{{- if and (dig "enabled" false $ingress) (eq (dig "className" "" $ingress) "traefik") (not (has $traefik $peers)) }}
+{{- $peers = append $peers $traefik }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -8,10 +15,10 @@ spec:
     matchLabels:
       app.kubernetes.io/name: {{ .Chart.Name }}
   policyTypes: ["Ingress", "Egress"]
-  {{- if .Values.networkPolicy.allowedIngress }}
+  {{- if $peers }}
   ingress:
     - from:
-        {{- range .Values.networkPolicy.allowedIngress }}
+        {{- range $peers }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .namespace | quote }}

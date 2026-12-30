@@ -26,12 +26,12 @@ from .service_catalog import CATALOG_PATH, parse_catalog
 from .check_deployment_policies import check_deployment
 from .promote_image import GitHubReader, check_rejection_history, registry_digest, verify_run
 
-# Every caller of the reusable workflow names its job "release".
+# Each caller names its job after the service, so the names are "<service> / <job>" and unique.
 PUBLISH_JOBS = {
-    "release / Build and smoke": {"Build image", "Test the running image", "Upload tested image"},
-    "release / Scan image": {"Verify image archive", "Scan image with Trivy", "Scan image secrets",
+    "Build and smoke": {"Build image", "Test the running image", "Upload tested image"},
+    "Scan image": {"Verify image archive", "Scan image with Trivy", "Scan image secrets",
                              "Generate SBOM from tested image", "Upload image SBOM"},
-    "release / Publish image": {"Verify image archive", "Load the scanned image", "Publish image to GHCR",
+    "Publish image": {"Verify image archive", "Load the scanned image", "Publish image to GHCR",
                                 "Upload verified publication receipt"},
 }
 
@@ -144,31 +144,38 @@ def surface_review_marker(number, base, head, merge, operation):
 
 
 def is_documentation(path):
-    """Helm renders every file in templates, so a Markdown file there is a manifest."""
-    return path.endswith(".md") and "templates" not in path.lower().split("/")
+    """A Markdown file in a chart can be a manifest, or break the file limits of the release check."""
+    return path.endswith(".md") and not path.lower().startswith(("apps/", "catalog/"))
+
+
+# The two lines that the portal may propose. The regions are those of optimizer/data/regions.csv
+# in the platform repository. A snapshot may offer another region, which then needs an approval.
+PLACEMENT_LINES = (
+    re.compile(r"(?m)^(replicaCount:[ \t]*)[1-3](?=[ \t]*(?:#[^\r\n]*)?\r?$)"),
+    re.compile(r"(?m)^(nodeSelector:[ \t]*\r?\n[ \t]+idp\.example\.com/region:[ \t]*)"
+               r"(?:us-east-1|eu-west-1|ap-southeast-1)(?=[ \t]*(?:#[^\r\n]*)?\r?$)"),
+)
 
 
 def without_placement(text):
-    """Drop the image, which guard() checks, and the two fields that the portal may propose."""
-    values = load_yaml(text)
-    require(isinstance(values, dict), "Invalid workload values")
-    selector = values.get("nodeSelector")
-    if type(values.get("replicaCount")) is int:
-        del values["replicaCount"]
-    if isinstance(selector, dict) and selector.keys() == {"idp.example.com/region"}:
-        del values["nodeSelector"]
-    return {key: value for key, value in values.items() if key != "image"}
+    """Mask the placement lines. Comparing text avoids YAML that Python and Helm read differently."""
+    load_yaml(text)  # Refuses a NUL character, so no file can contain the mask itself.
+    for line in PLACEMENT_LINES:
+        text = line.sub("\\1\0", text)
+    return text
 
 
 def touches_deployment_surface(repository, base, merge):
+    """Return False only for documentation and placement. Every other file needs an approval.
+
+    The guard and the bot run from the repository root, so any new file there can change them.
+    """
     values = {service.values_path for service in CATALOG.values()}
-    paths = git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0")
-    # Values also select commands, a database and network rules, so only placement is exempt.
-    for path in values & set(paths):
-        if without_placement(git(repository, "show", f"{base}:{path}")) != without_placement(git(repository, "show", f"{merge}:{path}")):
-            return True
-    return any(path not in values and path.startswith(("apps/", "catalog/", "argocd/", "scripts/", ".github/workflows/", "promotion/"))
-               and not is_documentation(path) for path in paths)
+    paths = {path for path in git(repository, "diff", "--no-renames", "--name-only", "-z", base, merge).split("\0") if path}
+    if any(not is_documentation(path) for path in paths - values):
+        return True
+    return any(without_placement(git(repository, "show", f"{base}:{path}"))
+               != without_placement(git(repository, "show", f"{merge}:{path}")) for path in paths & values)
 
 
 def verify_workload_surface(repository, merge, *, expected_tag=None, service=WORKLOAD_API):
@@ -385,15 +392,16 @@ def publication_evidence(source, request, committed, now, service=WORKLOAD_API):
     require(current.get("id") == request.run_id and current.get("run_attempt") == request.run_attempt
             and run.get("status") == "completed", "Publication attempt is stale or incomplete")
     jobs = source.get(service.source_repository, f"{attempt}/jobs?per_page=100")
-    required_jobs = [job for job in jobs["jobs"] if job["name"] in PUBLISH_JOBS]
-    require(jobs["total_count"] == len(jobs["jobs"]) and len(required_jobs) == len(PUBLISH_JOBS)
-            and {job["name"] for job in required_jobs} == PUBLISH_JOBS.keys()
+    publish_jobs = {f"{service.name} / {name}": steps for name, steps in PUBLISH_JOBS.items()}
+    required_jobs = [job for job in jobs["jobs"] if job["name"] in publish_jobs]
+    require(jobs["total_count"] == len(jobs["jobs"]) and len(required_jobs) == len(publish_jobs)
+            and {job["name"] for job in required_jobs} == publish_jobs.keys()
             and all(job["conclusion"] == "success" for job in required_jobs),
             "Required build, scan or publishing job is missing, failed or skipped")
     for job in required_jobs:
-        steps = [step for step in job.get("steps", []) if step["name"] in PUBLISH_JOBS[job["name"]]]
-        require(len(steps) == len(PUBLISH_JOBS[job["name"]])
-                and {step["name"] for step in steps} == PUBLISH_JOBS[job["name"]]
+        steps = [step for step in job.get("steps", []) if step["name"] in publish_jobs[job["name"]]]
+        require(len(steps) == len(publish_jobs[job["name"]])
+                and {step["name"] for step in steps} == publish_jobs[job["name"]]
                 and all(step["conclusion"] == "success" for step in steps),
                 "Required validation, scan or publication step is missing, failed or skipped")
     receipt = source.receipt(request, service)
